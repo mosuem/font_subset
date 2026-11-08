@@ -87,6 +87,11 @@ struct hb_serialize_context_t
         virtual_links.push (o.virtual_links[i]);
     }
 
+    bool in_error () const
+    {
+      return real_links.in_error() || virtual_links.in_error();
+    }
+
     bool add_virtual_link (objidx_t objidx)
     {
       if (!objidx)
@@ -195,7 +200,7 @@ struct hb_serialize_context_t
      };
   }
 
-  hb_serialize_context_t (void *start_, unsigned int size) :
+  hb_serialize_context_t (void *start_, size_t size) :
     start ((char *) start_),
     end (start + size),
     current (nullptr)
@@ -230,7 +235,7 @@ struct hb_serialize_context_t
         || errors == HB_SERIALIZE_ERROR_ARRAY_OVERFLOW;
   }
 
-  void reset (void *start_, unsigned int size)
+  void reset (void *start_, size_t size)
   {
     start = (char*) start_;
     end = start + size;
@@ -327,11 +332,13 @@ struct hb_serialize_context_t
   __attribute__((returns_nonnull))
   Type *push ()
   {
-    if (unlikely (in_error ())) return start_embed<Type> ();
+    // Keep pushing when we've error'd out on int overflows, since pop_discard()
+    // and pop_pack() keep popping; otherwise they would pop the parent object.
+    if (unlikely (in_error () && !only_overflow ())) return start_embed<Type> ();
 
     object_t *obj = object_pool.alloc ();
     if (unlikely (!obj))
-      check_success (false);
+      err (HB_SERIALIZE_ERROR_OTHER);
     else
     {
       obj->head = head;
@@ -680,7 +687,7 @@ struct hb_serialize_context_t
   HB_NODISCARD
   Type *embed (const Type *obj)
   {
-    unsigned int size = obj->get_size ();
+    size_t size = obj->get_size ();
     Type *ret = this->allocate_size<Type> (size, false);
     if (unlikely (!ret)) return nullptr;
     hb_memcpy (ret, obj, size);
@@ -733,6 +740,7 @@ struct hb_serialize_context_t
   Type *extend_size (Type *obj, size_t size, bool clear = true)
   {
     if (unlikely (in_error ())) return nullptr;
+    if (unlikely (size >= INT_MAX)) { err (HB_SERIALIZE_ERROR_OTHER); return nullptr; }
 
     assert (this->start <= (char *) obj);
     assert ((char *) obj <= this->head);
