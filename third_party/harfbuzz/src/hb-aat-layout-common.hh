@@ -182,20 +182,26 @@ struct hb_aat_apply_context_t :
       buffer_glyph_set->add_array (glyphs, count);
     for (unsigned int i = 0; i < count; i++)
     {
+      bool at_end_of_text = buffer->idx == buffer->len;
+      if (at_end_of_text)
+	if (unlikely (!buffer->output_glyph (glyphs[i]))) return false;
+
+      hb_glyph_info_t &info = at_end_of_text ? buffer->prev () : buffer->cur ();
       if (glyphs[i] == DELETED_GLYPH)
       {
         buffer->scratch_flags |= HB_BUFFER_SCRATCH_FLAG_AAT_HAS_DELETED;
-	_hb_glyph_info_set_aat_deleted (&buffer->cur());
+	_hb_glyph_info_set_aat_deleted (&info);
       }
       else
       {
 #ifndef HB_NO_OT_LAYOUT
 	if (has_glyph_classes)
-	  _hb_glyph_info_set_glyph_props (&buffer->cur(),
+	  _hb_glyph_info_set_glyph_props (&info,
 					  gdef.get_glyph_props (glyphs[i]));
 #endif
       }
-      if (unlikely (!buffer->output_glyph (glyphs[i]))) return false;
+      if (!at_end_of_text)
+	if (unlikely (!buffer->output_glyph (glyphs[i]))) return false;
     }
     return true;
   }
@@ -222,12 +228,19 @@ struct hb_aat_apply_context_t :
   {
     buffer->scratch_flags |= HB_BUFFER_SCRATCH_FLAG_AAT_HAS_DELETED;
     _hb_glyph_info_set_aat_deleted (&buffer->cur());
+    if (likely (using_buffer_glyph_set))
+      buffer_glyph_set->add (DELETED_GLYPH);
     return buffer->replace_glyph (DELETED_GLYPH);
   }
 
   void replace_glyph_inplace (unsigned i, hb_codepoint_t glyph)
   {
     buffer->info[i].codepoint = glyph;
+    if (glyph == DELETED_GLYPH)
+    {
+      buffer->scratch_flags |= HB_BUFFER_SCRATCH_FLAG_AAT_HAS_DELETED;
+      _hb_glyph_info_set_aat_deleted (&buffer->info[i]);
+    }
     if (likely (using_buffer_glyph_set))
       buffer_glyph_set->add (glyph);
 #ifndef HB_NO_OT_LAYOUT
@@ -244,6 +257,48 @@ struct hb_aat_apply_context_t :
  */
 
 template <typename T> struct Lookup;
+
+/* Collects the glyphs of LookupFormat2 / LookupFormat4 segments.
+ *
+ * Segments are supposed to be sorted and disjoint, in which case adding
+ * them one by one touches each glyph and each page of the set at most once.
+ * The sanitizer does not check that, and a malformed table can repeat a
+ * segment spanning the whole glyph range thousands of times, each costing a
+ * full pass.  So once a segment is out of order, add the rest as a single
+ * range; that is a superset of the glyphs, which is fine for a set that is
+ * only used as a pre-filter. */
+template <typename segments_t, typename set_t, typename filter_t>
+static inline void
+collect_segments_glyphs_filtered (const segments_t &segments,
+				  set_t &glyphs,
+				  const void *base,
+				  const filter_t &filter)
+{
+  unsigned count = segments.get_length ();
+  hb_codepoint_t next = 0; /* One past the last glyph added. */
+  unsigned i;
+  for (i = 0; i < count; i++)
+  {
+    const auto &segment = segments[i];
+    if (segment.first < next) break; /* Not sorted and disjoint. */
+    if (!segment.may_match (base, filter))
+      continue;
+    segment.collect_glyphs_filtered (glyphs, base, filter);
+    next = segment.last + 1;
+  }
+
+  hb_codepoint_t first = HB_CODEPOINT_INVALID, last = 0;
+  for (; i < count; i++)
+  {
+    const auto &segment = segments[i];
+    if (!segment.may_match (base, filter))
+      continue;
+    first = hb_min (first, (hb_codepoint_t) segment.first);
+    last = hb_max (last, (hb_codepoint_t) segment.last);
+  }
+  if (first <= last)
+    glyphs.add_range (first, last);
+}
 
 template <typename T>
 struct LookupFormat0
@@ -304,11 +359,13 @@ struct LookupSegmentSingle
     if (first == DELETED_GLYPH) return;
     glyphs.add_range (first, last);
   }
+  template <typename filter_t>
+  bool may_match (const void *base HB_UNUSED, const filter_t &filter) const
+  { return first != DELETED_GLYPH && first <= last && filter (value); }
   template <typename set_t, typename filter_t>
-  void collect_glyphs_filtered (set_t &glyphs, const filter_t &filter) const
+  void collect_glyphs_filtered (set_t &glyphs, const void *base, const filter_t &filter) const
   {
-    if (first == DELETED_GLYPH) return;
-    if (!filter (value)) return;
+    if (!may_match (base, filter)) return;
     glyphs.add_range (first, last);
   }
 
@@ -345,17 +402,11 @@ struct LookupFormat2
   template <typename set_t>
   void collect_glyphs (set_t &glyphs) const
   {
-    unsigned count = segments.get_length ();
-    for (unsigned int i = 0; i < count; i++)
-      segments[i].collect_glyphs (glyphs);
+    collect_glyphs_filtered (glyphs, [] (const T &) { return true; });
   }
   template <typename set_t, typename filter_t>
   void collect_glyphs_filtered (set_t &glyphs, const filter_t &filter) const
-  {
-    unsigned count = segments.get_length ();
-    for (unsigned int i = 0; i < count; i++)
-      segments[i].collect_glyphs_filtered (glyphs, filter);
-  }
+  { collect_segments_glyphs_filtered (segments, glyphs, this, filter); }
 
   bool sanitize (hb_sanitize_context_t *c) const
   {
@@ -394,6 +445,10 @@ struct LookupSegmentArray
     if (first == DELETED_GLYPH) return;
     glyphs.add_range (first, last);
   }
+  /* Without looking at the values; for a superset. */
+  template <typename filter_t>
+  bool may_match (const void *base HB_UNUSED, const filter_t &filter HB_UNUSED) const
+  { return first != DELETED_GLYPH && first <= last; }
   template <typename set_t, typename filter_t>
   void collect_glyphs_filtered (set_t &glyphs, const void *base, const filter_t &filter) const
   {
@@ -449,17 +504,11 @@ struct LookupFormat4
   template <typename set_t>
   void collect_glyphs (set_t &glyphs) const
   {
-    unsigned count = segments.get_length ();
-    for (unsigned i = 0; i < count; i++)
-      segments[i].collect_glyphs (glyphs);
+    collect_glyphs_filtered (glyphs, [] (const T &) { return true; });
   }
   template <typename set_t, typename filter_t>
   void collect_glyphs_filtered (set_t &glyphs, const filter_t &filter) const
-  {
-    unsigned count = segments.get_length ();
-    for (unsigned i = 0; i < count; i++)
-      segments[i].collect_glyphs_filtered (glyphs, this, filter);
-  }
+  { collect_segments_glyphs_filtered (segments, glyphs, this, filter); }
 
   bool sanitize (hb_sanitize_context_t *c) const
   {
@@ -670,7 +719,7 @@ struct LookupFormat10
     TRACE_SANITIZE (this);
     return_trace (c->check_struct (this) &&
 		  hb_barrier () &&
-		  valueSize <= 4 &&
+		  1 <= valueSize && valueSize <= 4 &&
 		  valueArrayZ.sanitize (c, glyphCount * valueSize));
   }
 
@@ -792,7 +841,7 @@ struct Lookup
   public:
   DEFINE_SIZE_UNION (2, format.v);
 };
-DECLARE_NULL_NAMESPACE_BYTES_TEMPLATE1 (AAT, Lookup, 2);
+DECLARE_NULL_NAMESPACE_BYTES_TEMPLATE1 (AAT, Lookup, 13);
 
 /*
  * (Extended) State Table
@@ -924,7 +973,8 @@ struct StateTable
     const HBUSHORT *states = (this+stateArrayTable).arrayZ;
     const Entry<Extra> *entries = (this+entryTable).arrayZ;
 
-    unsigned int entry = states[state * n_classes + klass];
+    /* State can be negative; see sanitize().  Keep the index signed. */
+    unsigned int entry = states[state * (int) n_classes + (int) klass];
     DEBUG_MSG (APPLY, nullptr, "e%u", entry);
 
     return entries[entry];
@@ -973,16 +1023,17 @@ struct StateTable
       if (min_state < state_neg)
       {
 	/* Negative states. */
-	if (unlikely (hb_unsigned_mul_overflows (min_state, num_classes)))
+	unsigned int num_neg_states = -min_state;
+	if (unlikely (hb_unsigned_mul_overflows (num_neg_states, num_classes)))
 	  return_trace (false);
-	if (unlikely (!c->check_range (&states[min_state * num_classes],
-				       -min_state,
+	if (unlikely (!c->check_range (states - num_neg_states * num_classes,
+				       num_neg_states,
 				       row_stride)))
 	  return_trace (false);
 	if ((c->max_ops -= state_neg - min_state) <= 0)
 	  return_trace (false);
 	{ /* Sweep new states. */
-	  const HBUSHORT *stop = &states[min_state * num_classes];
+	  const HBUSHORT *stop = states - num_neg_states * num_classes;
 	  if (unlikely (stop > states))
 	    return_trace (false);
 	  for (const HBUSHORT *p = states; stop < p; p--)
@@ -1134,31 +1185,37 @@ struct ObsoleteTypes
   typedef ClassTable<HBUINT16> ClassTypeWide;
 
   template <typename T>
-  static unsigned int offsetToIndex (unsigned int offset,
-				     const void *base,
-				     const T *array)
+  static int offsetToIndex (int64_t offset,
+			    const void *base,
+			    const T *array)
   {
+    int64_t array_offset = (const char *) array - (const char *) base;
+    int bad_index = INT_MAX / T::static_size;
+
     /* https://github.com/harfbuzz/harfbuzz/issues/3483 */
     /* If offset is less than base, return an offset that would
      * result in an address half a 32bit address-space away,
      * to make sure sanitize fails even on 32bit builds. */
-    if (unlikely (offset < unsigned ((const char *) array - (const char *) base)))
-      return INT_MAX / T::static_size;
+    if (unlikely (offset < array_offset))
+      return bad_index;
 
     /* https://github.com/harfbuzz/harfbuzz/issues/2816 */
-    return (offset - unsigned ((const char *) array - (const char *) base)) / T::static_size;
+    int64_t index = (offset - array_offset) / T::static_size;
+    if (unlikely (index > bad_index))
+      return bad_index;
+    return index;
   }
   template <typename T>
-  static unsigned int byteOffsetToIndex (unsigned int offset,
-					 const void *base,
-					 const T *array)
+  static int byteOffsetToIndex (int64_t offset,
+				const void *base,
+				const T *array)
   {
     return offsetToIndex (offset, base, array);
   }
   template <typename T>
-  static unsigned int wordOffsetToIndex (unsigned int offset,
-					 const void *base,
-					 const T *array)
+  static int wordOffsetToIndex (int64_t offset,
+				const void *base,
+				const T *array)
   {
     return offsetToIndex (2 * offset, base, array);
   }
@@ -1266,8 +1323,7 @@ struct StateTableDriver
 				  next_state == StateTableT::STATE_START_OF_TEXT &&
 				  start_state_safe_to_break_eot &&
 				  is_not_actionable &&
-				  is_not_epsilon_transition &&
-				  !last_range;
+				  is_not_epsilon_transition;
 
 	if (is_null_transition)
 	{

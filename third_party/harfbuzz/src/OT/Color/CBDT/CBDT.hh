@@ -29,6 +29,8 @@
 
 #include "../../../hb-open-type.hh"
 #include "../../../hb-paint.hh"
+#include "../../../hb-map.hh"
+#include "../../../hb-set.hh"
 
 /*
  * CBLC -- Color Bitmap Location
@@ -43,6 +45,72 @@
 
 
 namespace OT {
+
+/* Tracks image data blocks emitted into the subset CBDT table so that
+ * identical subtables (for example the same bitmaps used by several strikes)
+ * can share a single copy. */
+struct cbdt_dedup_context_t
+{
+  struct entry_t
+  {
+    unsigned int base;		/* Offset of the data in cbdt_prime. */
+    unsigned int lstart;	/* Start index in lengths. */
+    unsigned int lcount;	/* Number of length entries. */
+  };
+
+  static uint64_t hash (unsigned int image_format,
+			const hb_vector_t<char> &data,
+			const hb_vector_t<unsigned int> &lengths)
+  {
+    uint32_t h = hb_hash (hb_bytes_t (data.arrayZ, data.length));
+    h = h * 31 + hb_hash (hb_bytes_t ((const char *) lengths.arrayZ,
+				      lengths.length * sizeof (unsigned int)));
+    return ((uint64_t) image_format << 32) | h;
+  }
+
+  bool find (uint64_t key,
+	     const hb_vector_t<char> &data,
+	     const hb_vector_t<unsigned int> &lengths,
+	     const hb_vector_t<char> &cbdt_prime,
+	     unsigned int *base /* OUT */) const
+  {
+    unsigned int *idx_p = nullptr;
+    if (!map.has (key, &idx_p)) return false;
+    const entry_t &e = entries[*idx_p];
+    /* The data and the per-glyph lengths must both match, otherwise the
+     * glyph extents implied by the offset array would differ. */
+    if (e.lcount != lengths.length) return false;
+    if (unlikely (e.base + data.length > (unsigned int) cbdt_prime.length)) return false;
+    if (hb_memcmp (cbdt_prime.arrayZ + e.base, data.arrayZ, data.length)) return false;
+    if (hb_memcmp (this->lengths.arrayZ + e.lstart,
+		   lengths.arrayZ, lengths.length * sizeof (unsigned int)))
+      return false;
+    *base = e.base;
+    return true;
+  }
+
+  bool add (uint64_t key,
+	    unsigned int base,
+	    const hb_vector_t<unsigned int> &lengths)
+  {
+    if (unlikely (entries.in_error () || this->lengths.in_error () || map.in_error ()))
+      return false;
+    entry_t e = {base, this->lengths.length, lengths.length};
+    if (unlikely (!entries.push_or_fail (e))) return false;
+    for (unsigned int length : lengths)
+      if (unlikely (!this->lengths.push_or_fail (length))) return false;
+    return map.set (key, entries.length - 1);
+  }
+
+  hb_hashmap_t<uint64_t, unsigned int> map;
+  hb_vector_t<entry_t> entries;
+  hb_vector_t<unsigned int> lengths; /* Concatenated per-entry lengths. */
+
+  /* Bytes that may still be copied out of the source CBDT table, shared
+   * across strikes.  Blocks of different glyphs may overlap or repeat, so
+   * checking each against the table length does not bound their sum. */
+  int64_t budget = hb_int_max (int64_t);
+};
 
 struct cblc_bitmap_size_subset_context_t
 {
@@ -59,6 +127,7 @@ struct cblc_bitmap_size_subset_context_t
 				 */
   hb_codepoint_t start_glyph;	/* OUT */
   hb_codepoint_t end_glyph;	/* OUT */
+  cbdt_dedup_context_t *dedup;	/* Shared across strikes; may be null. */
 };
 
 static inline bool
@@ -66,10 +135,13 @@ _copy_data_to_cbdt (hb_vector_t<char> *cbdt_prime,
 		    const void        *data,
 		    unsigned           length)
 {
-  unsigned int new_len = cbdt_prime->length + length;
-  if (unlikely (!cbdt_prime->alloc (new_len))) return false;
-  hb_memcpy (cbdt_prime->arrayZ + cbdt_prime->length, data, length);
-  cbdt_prime->length = new_len;
+  unsigned int old_len = cbdt_prime->length;
+  unsigned int new_len;
+  if (unlikely (hb_unsigned_add_overflows (old_len, length, &new_len) ||
+                new_len > INT_MAX ||
+                !cbdt_prime->resize_dirty ((int) new_len)))
+    return false;
+  hb_memcpy (cbdt_prime->arrayZ + old_len, data, length);
   return true;
 }
 
@@ -207,26 +279,26 @@ struct IndexSubtable
     hb_barrier ();
     switch (u.header.indexFormat)
     {
-    case 1: return_trace (u.format1.sanitize (c, glyph_count));
-    case 3: return_trace (u.format3.sanitize (c, glyph_count));
+    case 1: hb_barrier (); return_trace (u.format1.sanitize (c, glyph_count));
+    case 3: hb_barrier (); return_trace (u.format3.sanitize (c, glyph_count));
     default:return_trace (true);
     }
   }
 
   bool
   finish_subtable (hb_serialize_context_t *c,
-		   unsigned int cbdt_prime_len,
+		   unsigned int end_offset,
 		   unsigned int num_glyphs,
 		   unsigned int *size /* OUT (accumulated) */)
   {
     TRACE_SERIALIZE (this);
 
-    unsigned int local_offset = cbdt_prime_len - u.header.imageDataOffset;
     switch (u.header.indexFormat)
     {
-    case 1: return_trace (u.format1.add_offset (c, local_offset, size));
+    case 1: hb_barrier (); return_trace (u.format1.add_offset (c, end_offset, size));
     case 3: {
-      if (!u.format3.add_offset (c, local_offset, size))
+      hb_barrier ();
+      if (!u.format3.add_offset (c, end_offset, size))
 	return_trace (false);
       if (!(num_glyphs & 0x01))  // Pad to 32-bit alignment if needed.
 	return_trace (u.format3.add_offset (c, 0, size));
@@ -240,71 +312,14 @@ struct IndexSubtable
   }
 
   bool
-  fill_missing_glyphs (hb_serialize_context_t *c,
-		       unsigned int cbdt_prime_len,
-		       unsigned int num_missing,
-		       unsigned int *size /* OUT (accumulated) */,
-		       unsigned int *num_glyphs /* OUT (accumulated) */)
-  {
-    TRACE_SERIALIZE (this);
-
-    unsigned int local_offset = cbdt_prime_len - u.header.imageDataOffset;
-    switch (u.header.indexFormat)
-    {
-    case 1: {
-      for (unsigned int i = 0; i < num_missing; i++)
-      {
-	if (unlikely (!u.format1.add_offset (c, local_offset, size)))
-	  return_trace (false);
-	*num_glyphs += 1;
-      }
-      return_trace (true);
-    }
-    case 3: {
-      for (unsigned int i = 0; i < num_missing; i++)
-      {
-	if (unlikely (!u.format3.add_offset (c, local_offset, size)))
-	  return_trace (false);
-	*num_glyphs += 1;
-      }
-      return_trace (true);
-    }
-    // TODO: implement 2, 4, 5.
-    case 2:  // Add empty space in cbdt_prime?.
-    case 4: case 5:  // No-op as sparse is supported.
-    default: return_trace (false);
-    }
-  }
-
-  bool
-  copy_glyph_at_idx (hb_serialize_context_t *c, unsigned int idx,
-		     const char *cbdt, unsigned int cbdt_length,
-		     hb_vector_t<char> *cbdt_prime /* INOUT */,
-		     IndexSubtable *subtable_prime /* INOUT */,
-		     unsigned int *size /* OUT (accumulated) */) const
-  {
-    TRACE_SERIALIZE (this);
-
-    unsigned int offset, length, format;
-    if (unlikely (!get_image_data (idx, &offset, &length, &format))) return_trace (false);
-    if (unlikely (offset > cbdt_length || cbdt_length - offset < length)) return_trace (false);
-
-    auto *header_prime = subtable_prime->get_header ();
-    unsigned int new_local_offset = cbdt_prime->length - (unsigned int) header_prime->imageDataOffset;
-    if (unlikely (!_copy_data_to_cbdt (cbdt_prime, cbdt + offset, length))) return_trace (false);
-
-    return_trace (subtable_prime->add_offset (c, new_local_offset, size));
-  }
-
-  bool
   add_offset (hb_serialize_context_t *c, unsigned int local_offset,
 	      unsigned int *size /* OUT (accumulated) */)
   {
     TRACE_SERIALIZE (this);
     switch (u.header.indexFormat)
     {
-    case 1: return_trace (u.format1.add_offset (c, local_offset, size));
-    case 3: return_trace (u.format3.add_offset (c, local_offset, size));
+    case 1: hb_barrier (); return_trace (u.format1.add_offset (c, local_offset, size));
+    case 3: hb_barrier (); return_trace (u.format3.add_offset (c, local_offset, size));
     // TODO: Implement tables 2, 4, 5
     case 2:  // Should be a no-op.
     case 4: case 5:  // Handle sparse cases.
@@ -329,8 +344,8 @@ struct IndexSubtable
     *format = u.header.imageFormat;
     switch (u.header.indexFormat)
     {
-    case 1: return u.format1.get_image_data (idx, offset, length);
-    case 3: return u.format3.get_image_data (idx, offset, length);
+    case 1: hb_barrier (); return u.format1.get_image_data (idx, offset, length);
+    case 3: hb_barrier (); return u.format3.get_image_data (idx, offset, length);
     default: return false;
     }
   }
@@ -403,12 +418,13 @@ struct IndexSubtableRecord
 
     auto *old_subtable = get_subtable (base);
     auto *old_header = old_subtable->get_header ();
+    unsigned int image_format = old_header->imageFormat;
 
-    subtable->populate_header (old_header->indexFormat,
-			       old_header->imageFormat,
-			       bitmap_size_context->cbdt_prime->length,
-			       &bitmap_size_context->size);
-
+    /* Collect this subtable's image data and the length of each glyph's block
+     * (zero for glyphs without data). This allows an earlier identical
+     * subtable to share the same data. */
+    hb_vector_t<char> data;
+    hb_vector_t<unsigned int> lengths;
     unsigned int num_glyphs = 0;
     bool early_exit = false;
     for (unsigned int i = *start; i < lookup->length; i++)
@@ -424,12 +440,9 @@ struct IndexSubtableRecord
 	break;
       }
       unsigned int num_missing = record->add_glyph_for_subset (new_gid);
-      if (unlikely (!subtable->fill_missing_glyphs (c->serializer,
-						    bitmap_size_context->cbdt_prime->length,
-						    num_missing,
-						    &bitmap_size_context->size,
-						    &num_glyphs)))
-	return_trace (false);
+      for (unsigned int j = 0; j < num_missing; j++)
+	if (unlikely (!c->serializer->check_success (lengths.push_or_fail (0))))
+	  return_trace (false);
 
       hb_codepoint_t old_gid = 0;
       c->plan->old_gid_for_new_gid (new_gid, &old_gid);
@@ -437,20 +450,68 @@ struct IndexSubtableRecord
 	return_trace (false);
 
       unsigned int old_idx = (unsigned int) old_gid - next_record->firstGlyphIndex;
-      if (unlikely (!next_subtable->copy_glyph_at_idx (c->serializer,
-						       old_idx,
-						       bitmap_size_context->cbdt,
-						       bitmap_size_context->cbdt_length,
-						       bitmap_size_context->cbdt_prime,
-						       subtable,
-						       &bitmap_size_context->size)))
+      unsigned int offset, length, format;
+      if (unlikely (!next_subtable->get_image_data (old_idx, &offset, &length, &format)))
 	return_trace (false);
-      num_glyphs += 1;
+      if (unlikely (offset > bitmap_size_context->cbdt_length ||
+		    bitmap_size_context->cbdt_length - offset < length))
+	return_trace (false);
+      if (unlikely (bitmap_size_context->dedup &&
+		    !hb_budget_spend (bitmap_size_context->dedup->budget, length)))
+	return_trace (false);
+      if (unlikely (!c->serializer->check_success (
+			_copy_data_to_cbdt (&data,
+					    bitmap_size_context->cbdt + offset,
+					    length))))
+	return_trace (false);
+      if (unlikely (!c->serializer->check_success (lengths.push_or_fail (length))))
+	return_trace (false);
+      num_glyphs += 1 + num_missing;
     }
     if (!early_exit)
       *start = lookup->length;
+
+    /* Find or append the data block for this subtable. */
+    unsigned int image_data_offset;
+    cbdt_dedup_context_t *dedup = bitmap_size_context->dedup;
+    bool shared = false;
+    uint64_t key = 0;
+    if (dedup && data.length)
+    {
+      key = cbdt_dedup_context_t::hash (image_format, data, lengths);
+      shared = dedup->find (key, data, lengths,
+			    *bitmap_size_context->cbdt_prime,
+			    &image_data_offset);
+    }
+    if (!shared)
+    {
+      image_data_offset = bitmap_size_context->cbdt_prime->length;
+      if (unlikely (!c->serializer->check_success (
+			_copy_data_to_cbdt (bitmap_size_context->cbdt_prime,
+					    data.arrayZ, data.length))))
+	return_trace (false);
+      if (dedup && data.length)
+	/* The bitmap data is already copied; caching is best-effort. */
+	(void) dedup->add (key, image_data_offset, lengths);
+    }
+
+    subtable->populate_header (old_header->indexFormat,
+			       image_format,
+			       image_data_offset,
+			       &bitmap_size_context->size);
+
+    /* Glyphs without data use the offset of the following block's start,
+     * which yields a zero length span, matching the old behavior. */
+    unsigned int cumulative = 0;
+    for (unsigned int length : lengths)
+    {
+      if (unlikely (!subtable->add_offset (c->serializer, cumulative,
+					   &bitmap_size_context->size)))
+	return_trace (false);
+      cumulative += length;
+    }
     if (unlikely (!subtable->finish_subtable (c->serializer,
-					      bitmap_size_context->cbdt_prime->length,
+					      cumulative,
 					      num_glyphs,
 					      &bitmap_size_context->size)))
       return_trace (false);
@@ -545,6 +606,24 @@ struct IndexSubtableArray
 		hb_vector_t<hb_pair_t<hb_codepoint_t,
 		const IndexSubtableRecord*>> *lookup /* OUT */) const
   {
+    /* Map each retained glyph to the first record covering it, as
+     * find_table () would, by walking the records once instead of once
+     * per glyph: the records are not necessarily sorted or disjoint, and a
+     * font can make every search fail (numTables is a 32-bit field). */
+    hb_set_t glyphs (*c->plan->glyphset ());
+    hb_map_t record_map;
+    for (unsigned int i = 0; i < bitmap_size_context->num_tables; i++)
+    {
+      hb_codepoint_t first = indexSubtablesZ[i].firstGlyphIndex;
+      hb_codepoint_t last = indexSubtablesZ[i].lastGlyphIndex;
+      if (!glyphs.intersects (first, last)) continue;
+      for (hb_codepoint_t old_gid = first - 1;
+	   glyphs.next (&old_gid) && old_gid <= last;)
+	record_map.set (old_gid, i);
+      glyphs.del_range (first, last);
+    }
+    if (unlikely (!c->serializer->propagate_error (glyphs, record_map))) return;
+
     bool start_glyph_is_set = false;
     unsigned num_glyphs = c->plan->num_output_glyphs ();
     for (hb_codepoint_t new_gid = 0; new_gid < num_glyphs; new_gid++)
@@ -552,8 +631,9 @@ struct IndexSubtableArray
       hb_codepoint_t old_gid;
       if (unlikely (!c->plan->old_gid_for_new_gid (new_gid, &old_gid))) continue;
 
-      const IndexSubtableRecord* record = find_table (old_gid, bitmap_size_context->num_tables);
-      if (unlikely (!record)) continue;
+      hb_codepoint_t record_idx = record_map.get (old_gid);
+      if (record_idx == HB_MAP_VALUE_INVALID) continue;
+      const IndexSubtableRecord* record = &indexSubtablesZ[record_idx];
 
       // Don't add gaps to the lookup. The best way to determine if a glyph is a
       // gap is that it has no image data.
@@ -653,7 +733,8 @@ struct BitmapSizeTable
   bool
   subset (hb_subset_context_t *c, const void *base,
 	  const char *cbdt, unsigned int cbdt_length,
-	  hb_vector_t<char> *cbdt_prime /* INOUT */) const
+	  hb_vector_t<char> *cbdt_prime /* INOUT */,
+	  cbdt_dedup_context_t *dedup /* INOUT */) const
   {
     TRACE_SUBSET (this);
     auto *out_table = c->serializer->embed (this);
@@ -667,6 +748,7 @@ struct BitmapSizeTable
     bitmap_size_context.num_tables = numberOfIndexSubtables;
     bitmap_size_context.start_glyph = 1;
     bitmap_size_context.end_glyph = 0;
+    bitmap_size_context.dedup = dedup;
 
     if (!out_table->indexSubtableArrayOffset.serialize_subset (c,
 							       indexSubtableArrayOffset,
@@ -764,7 +846,8 @@ struct CBLC
   bool
   subset_size_table (hb_subset_context_t *c, const BitmapSizeTable& table,
 		     const char *cbdt /* IN */, unsigned int cbdt_length,
-		     CBLC *cblc_prime /* INOUT */, hb_vector_t<char> *cbdt_prime /* INOUT */) const
+		     CBLC *cblc_prime /* INOUT */, hb_vector_t<char> *cbdt_prime /* INOUT */,
+		     cbdt_dedup_context_t *dedup /* INOUT */) const
   {
     TRACE_SUBSET (this);
     cblc_prime->sizeTables.len++;
@@ -772,7 +855,7 @@ struct CBLC
     auto snap = c->serializer->snapshot ();
     auto cbdt_prime_len = cbdt_prime->length;
 
-    if (!table.subset (c, this, cbdt, cbdt_length, cbdt_prime))
+    if (!table.subset (c, this, cbdt, cbdt_length, cbdt_prime, dedup))
     {
       cblc_prime->sizeTables.len--;
       c->serializer->revert (snap);
@@ -788,7 +871,10 @@ struct CBLC
   protected:
   const BitmapSizeTable &choose_strike (hb_font_t *font) const
   {
-    unsigned count = sizeTables.len;
+    /* Strikes beyond HB_CBLC_MAX_STRIKES are ignored, such that a font
+     * claiming a huge number of them cannot make every per-glyph query
+     * walk them all. */
+    unsigned count = hb_min (sizeTables.len, (unsigned) HB_CBLC_MAX_STRIKES);
     if (unlikely (!count))
       return Null (BitmapSizeTable);
 
@@ -882,10 +968,10 @@ struct CBDT
       {
 	float x_scale = upem / (float) strike.ppemX;
 	float y_scale = upem / (float) strike.ppemY;
-	extents->x_bearing = roundf (extents->x_bearing * x_scale);
-	extents->y_bearing = roundf (extents->y_bearing * y_scale);
-	extents->width = roundf (extents->width * x_scale);
-	extents->height = roundf (extents->height * y_scale);
+	extents->x_bearing = hb_clamp_to<hb_position_t> (roundf (extents->x_bearing * x_scale));
+	extents->y_bearing = hb_clamp_to<hb_position_t> (roundf (extents->y_bearing * y_scale));
+	extents->width = hb_clamp_to<hb_position_t> (roundf (extents->width * x_scale));
+	extents->height = hb_clamp_to<hb_position_t> (roundf (extents->height * y_scale));
       }
 
       return true;
@@ -1015,8 +1101,10 @@ CBLC::subset (hb_subset_context_t *c) const
   }
   _copy_data_to_cbdt (&cbdt_prime, cbdt, CBDT::min_size);
 
+  cbdt_dedup_context_t dedup;
+  dedup.budget = (int64_t) cbdt_length * HB_SUBSET_CBDT_MAX_COPY_FACTOR;
   for (const BitmapSizeTable& table : + sizeTables.iter ())
-    subset_size_table (c, table, (const char *) cbdt, cbdt_length, cblc_prime, &cbdt_prime);
+    subset_size_table (c, table, (const char *) cbdt, cbdt_length, cblc_prime, &cbdt_prime, &dedup);
 
   hb_blob_destroy (cbdt_blob);
 

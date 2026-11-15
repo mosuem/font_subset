@@ -36,6 +36,7 @@
 #include "hb-ot-map.hh"
 #include "hb-ot-layout-common.hh"
 #include "hb-ot-layout-gdef-table.hh"
+#include "hb-depend-data.hh"
 
 
 namespace OT {
@@ -69,7 +70,13 @@ struct hb_closure_context_t :
 {
   typedef return_t (*recurse_func_t) (hb_closure_context_t *c, unsigned lookup_index, hb_set_t *covered_seq_indicies, unsigned seq_index, unsigned end_index);
   template <typename T>
-  return_t dispatch (const T &obj) { obj.closure (this); return hb_empty_t (); }
+  return_t dispatch (const T &obj)
+  {
+    /* Every subtable visit walks its coverage at least once. */
+    if (likely (spend_budget (HB_BUDGET_1, 1 + obj.get_coverage ().get_record_count ())))
+      obj.closure (this);
+    return hb_empty_t ();
+  }
   static return_t default_return_value () { return hb_empty_t (); }
   void recurse (unsigned lookup_index, hb_set_t *covered_seq_indicies, unsigned seq_index, unsigned end_index)
   {
@@ -85,11 +92,28 @@ struct hb_closure_context_t :
   { lookup_count = 0; }
 
   bool lookup_limit_exceeded ()
-  { return lookup_count > HB_MAX_LOOKUP_VISIT_COUNT; }
+  { return lookup_count > HB_MAX_LOOKUP_VISIT_COUNT || budget < 0; }
+
+  /* The visit count does not bound the work: a visit can walk many times
+   * the size of the table through shared offsets, and every glyph added to
+   * the closure makes all lookups visitable again.  closure() implementations
+   * charge what they walk here; once the budget is spent the closure stops,
+   * as it does at the visit limit. */
+  bool spend_budget (unsigned int cost, unsigned int mult = 1)
+  { return hb_budget_spend (budget, cost, mult); }
+
+  template <typename Base, typename Offsets>
+  bool spend_coverages (const Base *base, const Offsets &coverages)
+  {
+    for (const auto &offset : coverages)
+      if (unlikely (!spend_budget (HB_BUDGET_1, 1 + (base+offset).get_record_count ())))
+	return false;
+    return true;
+  }
 
   bool should_visit_lookup (unsigned int lookup_index)
   {
-    if (lookup_count++ > HB_MAX_LOOKUP_VISIT_COUNT)
+    if (lookup_count++ > HB_MAX_LOOKUP_VISIT_COUNT || budget < 0)
       return false;
 
     if (is_lookup_done (lookup_index))
@@ -105,9 +129,12 @@ struct hb_closure_context_t :
       return true;
 
     /* Have we visited this lookup with the current set of glyphs? */
-    if (done_lookups_glyph_count->get (lookup_index) != glyphs->get_population ())
+    unsigned pop = glyphs->get_population ();
+    if (unlikely (pop == HB_MAP_VALUE_INVALID)) // Avoid sentinel interference.
+      pop--;
+    if (done_lookups_glyph_count->get (lookup_index) != pop)
     {
-      done_lookups_glyph_count->set (lookup_index, glyphs->get_population ());
+      done_lookups_glyph_count->set (lookup_index, pop);
 
       if (!done_lookups_glyph_set->has (lookup_index))
       {
@@ -196,6 +223,7 @@ struct hb_closure_context_t :
   hb_map_t *done_lookups_glyph_count;
   hb_hashmap_t<unsigned, hb::unique_ptr<hb_set_t>> *done_lookups_glyph_set;
   unsigned int lookup_count = 0;
+  int64_t budget = HB_BUDGET_LAYOUT_CLOSURE;
 };
 
 
@@ -287,19 +315,39 @@ struct hb_would_apply_context_t :
   static return_t default_return_value () { return false; }
   bool stop_sublookup_iteration (return_t r) const { return r; }
 
+  /* Subtable, rule and ligature offsets can alias each other, so a font can
+   * declare far more of them than it has bytes.  When running as part of
+   * shaping, charge walking them to the buffer's work budget, the way
+   * hb_ot_apply_context_t does. */
+  bool charge_ops (unsigned int count)
+  {
+    if (!buffer) return true;
+    if (unlikely (buffer->max_ops < (int) count))
+    {
+      buffer->max_ops = -1;
+      buffer->successful = false;
+      return false;
+    }
+    buffer->max_ops -= (int) count;
+    return true;
+  }
+
   hb_face_t *face;
   const hb_codepoint_t *glyphs;
   unsigned int len;
   bool zero_context;
+  hb_buffer_t *buffer; /* nullptr when called from the public API. */
 
   hb_would_apply_context_t (hb_face_t *face_,
 			    const hb_codepoint_t *glyphs_,
 			    unsigned int len_,
-			    bool zero_context_) :
+			    bool zero_context_,
+			    hb_buffer_t *buffer_ = nullptr) :
 			      face (face_),
 			      glyphs (glyphs_),
 			      len (len_),
-			      zero_context (zero_context_) {}
+			      zero_context (zero_context_),
+			      buffer (buffer_) {}
 };
 
 struct hb_collect_glyphs_context_t :
@@ -375,7 +423,451 @@ struct hb_collect_glyphs_context_t :
   void set_recurse_func (recurse_func_t func) { recurse_func = func; }
 };
 
+struct hb_depend_context_t :
+       hb_dispatch_context_t<hb_depend_context_t>
+{
+  enum glyph_set_type_t
+  {
+    GLYPH_SET_CLASS,
+    GLYPH_SET_COVERAGE,
+    GLYPH_SET_SINGLE
+  };
 
+  static constexpr hb_codepoint_t SINGLE_GLYPH_ACTIVE_FLAG = 0x80000000u;
+
+  struct glyph_set_cache_key_t
+  {
+    glyph_set_cache_key_t () = default;
+    glyph_set_cache_key_t (const void *data_, unsigned value_, glyph_set_type_t type_)
+      : data (data_), value (value_), type (type_) {}
+
+    bool operator == (const glyph_set_cache_key_t &o) const
+    { return data == o.data && value == o.value && type == o.type; }
+
+    uint32_t hash () const
+    {
+      uint32_t current = hb_hash ((uintptr_t) data);
+      current = current * 31 + hb_hash (value);
+      return current * 31 + hb_hash ((unsigned) type);
+    }
+
+    const void *data = nullptr;
+    unsigned value = 0;
+    glyph_set_type_t type = GLYPH_SET_CLASS;
+  };
+
+  struct context_set_cache_key_t
+  {
+    context_set_cache_key_t () = default;
+    context_set_cache_key_t (const void *rule_,
+			     const void *record_,
+			     const void *data_,
+			     hb_codepoint_t active_glyphs_,
+			     unsigned value_,
+			     unsigned format_)
+      : rule (rule_), record (record_), data (data_), active_glyphs (active_glyphs_),
+	value (value_), format (format_) {}
+
+    bool operator == (const context_set_cache_key_t &o) const
+    {
+      return rule == o.rule &&
+	     record == o.record &&
+	     data == o.data &&
+	     active_glyphs == o.active_glyphs &&
+	     value == o.value &&
+	     format == o.format;
+    }
+
+    uint32_t hash () const
+    {
+      uint32_t current = hb_hash ((uintptr_t) rule);
+      current = current * 31 + hb_hash ((uintptr_t) record);
+      current = current * 31 + hb_hash ((uintptr_t) data);
+      current = current * 31 + hb_hash (active_glyphs);
+      current = current * 31 + hb_hash (value);
+      return current * 31 + hb_hash (format);
+    }
+
+    const void *rule = nullptr;
+    const void *record = nullptr;
+    const void *data = nullptr;
+    hb_codepoint_t active_glyphs = HB_CODEPOINT_INVALID;
+    unsigned value = 0;
+    unsigned format = 0;
+  };
+
+  struct recurse_key_t
+  {
+    recurse_key_t () = default;
+    recurse_key_t (unsigned lookup_index_,
+                   hb_codepoint_t active_glyphs_,
+                   hb_codepoint_t recurse_path_,
+                   hb_codepoint_t context_set_)
+      : lookup_index (lookup_index_),
+        active_glyphs (active_glyphs_),
+        recurse_path (recurse_path_),
+        context_set (context_set_) {}
+
+    bool operator == (const recurse_key_t &o) const
+    {
+      return lookup_index == o.lookup_index &&
+             active_glyphs == o.active_glyphs &&
+             recurse_path == o.recurse_path &&
+             context_set == o.context_set;
+    }
+
+    uint32_t hash () const
+    {
+      uint32_t current = 0x84222325;
+      current = (current ^ hb_hash (lookup_index)) * 16777619;
+      current = (current ^ hb_hash (active_glyphs)) * 16777619;
+      current = (current ^ hb_hash (recurse_path)) * 16777619;
+      current = (current ^ hb_hash (context_set)) * 16777619;
+      return current;
+    }
+
+    unsigned lookup_index = 0;
+    hb_codepoint_t active_glyphs = 0;
+    hb_codepoint_t recurse_path = 0;
+    hb_codepoint_t context_set = HB_CODEPOINT_INVALID;
+  };
+
+  typedef return_t (*recurse_func_t) (hb_depend_context_t *c, unsigned lookup_index, hb_bit_page_t *covered_seq_indices, unsigned seq_index, unsigned end_index);
+  /* return_t is hb_empty_t — dispatch is purely for side-effects, like hb_closure_context_t. */
+  template <typename T>
+  return_t dispatch (const T &obj) { obj.depend (this); return hb_empty_t (); }
+  static return_t default_return_value () { return hb_empty_t (); }
+
+  void recurse (unsigned lookup_idx, hb_bit_page_t *covered_seq_indices, unsigned seq_index, unsigned end_index)
+  {
+    /* Cycle detection using call-stack semantics: block re-entry of a
+     * lookup that is currently on the execution stack, but allow it again
+     * once it has returned.
+     *
+     * A flat "visited" set would be wrong: the same lookup legitimately
+     * appears more than once when a rule iterates over multiple sequence
+     * positions — each such call is independent and must be processed.
+     *
+     * Cutting an in-progress cycle is safe because the active glyph set
+     * can only stay the same or shrink as we recurse.  If we re-encounter
+     * lookup L while it is still on the stack, L is already executing
+     * with a context at least as broad, so any edges a re-entry would add
+     * are a subset of what L is already in the process of registering.
+     *
+     * lookups_seen is pre-seeded with the top-level lookup index in
+     * GSUB_accelerator_t::depend before the direct depend() call, so
+     * that indirect cycles of the form A→B→A are also caught here.
+     *
+     * lookups_seen only cuts cycles; a chain of distinct lookups would
+     * otherwise recurse once per lookup in the table, so also apply the
+     * same nesting limit the closure contexts use.  Shaping never applies
+     * lookups nested deeper than this, so no reachable edge is lost. */
+    if (unlikely (!nesting_level_left || !depend_data->successful)) return;
+    if (lookups_seen.has (lookup_idx)) return;
+    lookups_seen.add (lookup_idx);
+
+    /* Intern the ordered recursion path instead of copying and interning the
+     * lookups_seen set.  Path identity is more specific than set identity but
+     * never merges states with different cycle-detection behavior. */
+    hb_codepoint_t parent_path = recurse_path;
+    uint64_t path_key = (uint64_t) parent_path << 32 | lookup_idx;
+    hb_codepoint_t *path = nullptr;
+    hb_codepoint_t path_index;
+    if (!recurse_path_to_index.has (path_key, &path))
+    {
+      path_index = recurse_path_to_index.get_population () + 1;
+      /* Every distinct path is walked and memoized separately, so lookups
+       * that invoke each other in every order intern a factorial number of
+       * them.  reset_recurse_cache() clears recurse_path_to_index per
+       * top-level lookup, so bound the paths over the whole table with a
+       * separate counter and report the incomplete graph as a failure
+       * rather than emit it. */
+      if (unlikely (++total_recurse_paths > HB_MAX_DEPEND_RECURSE_PATHS ||
+		    !recurse_path_to_index.set (path_key, path_index)))
+      {
+	depend_data->fail ();
+	lookups_seen.del (lookup_idx);
+	return;
+      }
+    }
+    else
+      path_index = *path;
+    recurse_path = path_index;
+    nesting_level_left--;
+    recurse_func (this, lookup_idx, covered_seq_indices, seq_index, end_index);
+    nesting_level_left++;
+    recurse_path = parent_path;
+    lookups_seen.del (lookup_idx);
+  }
+
+  struct active_glyphs_frame_t
+  {
+    hb_set_t glyphs;
+    hb_codepoint_t active_idx = HB_CODEPOINT_INVALID;
+    bool use_root = false;
+  };
+
+  const hb_set_t& parent_active_glyphs ()
+  {
+    if (!active_glyphs_stack_depth)
+      return *glyphs;
+
+    const active_glyphs_frame_t &frame = active_glyphs_stack[active_glyphs_stack_depth - 1];
+    return frame.use_root ? *glyphs : frame.glyphs;
+  }
+
+  hb_set_t* push_cur_active_glyphs (hb_codepoint_t active_idx = HB_CODEPOINT_INVALID)
+  {
+    if (active_glyphs_stack_depth == active_glyphs_stack.length &&
+	unlikely (!active_glyphs_stack.push_or_fail ()))
+      return nullptr;
+
+    active_glyphs_frame_t &frame = active_glyphs_stack[active_glyphs_stack_depth++];
+    frame.glyphs.clear ();
+    frame.active_idx = active_idx;
+    frame.use_root = false;
+    return &frame.glyphs;
+  }
+
+  bool push_root_active_glyphs ()
+  {
+    if (active_glyphs_stack_depth == active_glyphs_stack.length &&
+	unlikely (!active_glyphs_stack.push_or_fail ()))
+      return false;
+
+    active_glyphs_stack[active_glyphs_stack_depth++].use_root = true;
+    return true;
+  }
+
+  bool pop_cur_done_glyphs ()
+  {
+    if (!active_glyphs_stack_depth)
+      return false;
+
+    active_glyphs_stack_depth--;
+    return true;
+  }
+
+  bool get_parent_active_glyphs_index (hb_codepoint_t *active_idx)
+  {
+    if (!active_glyphs_stack_depth ||
+	active_glyphs_stack[active_glyphs_stack_depth - 1].use_root)
+    {
+      *active_idx = HB_CODEPOINT_INVALID;
+      return true;
+    }
+
+    active_glyphs_frame_t &frame = active_glyphs_stack[active_glyphs_stack_depth - 1];
+    *active_idx = frame.active_idx;
+    if (*active_idx != HB_CODEPOINT_INVALID)
+      return true;
+
+    hb_codepoint_t glyph;
+    if (frame.glyphs.get_singleton (&glyph) &&
+	likely (glyph < SINGLE_GLYPH_ACTIVE_FLAG))
+      *active_idx = glyph | SINGLE_GLYPH_ACTIVE_FLAG;
+    else if (!find_or_create_recurse_set (frame.glyphs, active_idx))
+      return false;
+
+    frame.active_idx = *active_idx;
+    return true;
+  }
+
+  bool get_context_set_cache_key (const void *rule,
+				  const void *record,
+				  const void *data,
+				  unsigned value,
+				  unsigned format,
+				  context_set_cache_key_t *key)
+  {
+    hb_codepoint_t active_idx;
+    if (!get_parent_active_glyphs_index (&active_idx))
+      return false;
+    *key = context_set_cache_key_t (rule, record, data, active_idx, value, format);
+    return true;
+  }
+
+  bool get_recurse_key (unsigned lookup_idx, recurse_key_t *key)
+  {
+    /* The active glyphs and in-progress lookup set are part of the state.
+     * Omitting the latter would make memoization incorrect for cyclic lookup
+     * graphs whose available recursive paths depend on their ancestry.
+     * Edge flags are not part of the state: they affect neither traversal nor
+     * edge identity, so revisiting with different flags can only find edges
+     * that the deduplication table already contains. */
+    hb_codepoint_t active_idx;
+    if (!get_parent_active_glyphs_index (&active_idx))
+      return false;
+
+    *key = recurse_key_t (lookup_idx,
+                          active_idx,
+                          recurse_path,
+                          depend_data->current_context_set_index);
+    return !completed_recursions.has (*key);
+  }
+
+  void finish_recurse (const recurse_key_t &key)
+  { depend_data->check_success (completed_recursions.set (key, true)); }
+
+  /* hb_hashmap_t::clear() walks the whole table and keeps its storage.
+   * Keep the storage only if the lookup that just finished made use of it.
+   * Otherwise one lookup that grew the table would make every later lookup
+   * pay for its full capacity, however little that lookup recursed. */
+  template <typename Map>
+  static void clear_or_release (Map &map)
+  {
+    if (map.size () > 64 && map.get_population () < map.size () / 8)
+      map = Map ();  /* Swaps in fresh storage; a no-op in error state. */
+    map.clear ();
+  }
+
+  void reset_recurse_cache ()
+  {
+    clear_or_release (completed_recursions);
+    clear_or_release (recurse_path_to_index);
+    recurse_path = 0;
+  }
+
+  bool find_or_create_recurse_set (const hb_set_t &set, hb_codepoint_t *index)
+  {
+    hb_codepoint_t *existing = nullptr;
+    if (recurse_set_to_index.has (&set, &existing))
+    {
+      *index = *existing;
+      return true;
+    }
+
+    if (unlikely (!depend_data->charge_set (set)))
+      return false;
+
+    hb_set_t *copy = hb_object_create<hb_set_t> ();
+    if (unlikely (!copy))
+      return depend_data->fail ();
+    copy->set (set);
+    if (unlikely (copy->in_error ()))
+    {
+      hb_set_destroy (copy);
+      return depend_data->fail ();
+    }
+
+    *index = recurse_sets.length;
+    if (unlikely (*index & SINGLE_GLYPH_ACTIVE_FLAG))
+    {
+      hb_set_destroy (copy);
+      return depend_data->fail ();
+    }
+    if (unlikely (!recurse_sets.push_or_fail (hb::unique_ptr<hb_set_t> {copy})))
+      return depend_data->fail ();
+    if (unlikely (!recurse_set_to_index.set (recurse_sets[*index].get (), *index)))
+      return depend_data->fail ();
+    return true;
+  }
+
+  const hb_set_t *find_or_create_glyph_set (const void *data,
+                                             unsigned value,
+                                             glyph_set_type_t type);
+  hb_codepoint_t find_or_create_cached_context_set (const hb_set_t *set);
+
+  struct depend_scratch_t
+  {
+    void clear ()
+    {
+      preliminary_context.clear ();
+      position_scratch.clear ();
+      pos_glyphs.clear ();
+      position_context.clear ();
+      disjunctive_indices.clear ();
+      filtered_disjunctive_indices.clear ();
+      backtrack_sets.clear ();
+      lookahead_sets.clear ();
+      input_position_glyphs.clear ();
+      cached_context_sets.clear ();
+      compact_workspace.clear ();
+    }
+
+    hb_set_t preliminary_context;
+    hb_set_t position_scratch;
+    hb_set_t pos_glyphs;
+    hb_set_t position_context;
+    hb_set_t disjunctive_indices;
+    hb_set_t filtered_disjunctive_indices;
+    hb_vector_t<const hb_set_t *> backtrack_sets;
+    hb_vector_t<const hb_set_t *> lookahead_sets;
+    hb_vector_t<const hb_set_t *> input_position_glyphs;
+    hb_vector_t<hb_codepoint_t> cached_context_sets;
+    hb_vector_t<unsigned> compact_workspace;
+    depend_scratch_t *next = nullptr;
+  };
+
+  depend_scratch_t *acquire_depend_scratch ()
+  {
+    depend_scratch_t *scratch = depend_scratch_pool;
+    if (scratch)
+      depend_scratch_pool = scratch->next;
+    else
+    {
+      scratch = (depend_scratch_t *) hb_malloc (sizeof (depend_scratch_t));
+      if (unlikely (!scratch))
+      {
+        depend_data->fail ();
+        return nullptr;
+      }
+      new (scratch) depend_scratch_t ();
+    }
+
+    scratch->next = nullptr;
+    scratch->clear ();
+    return scratch;
+  }
+
+  void release_depend_scratch (depend_scratch_t *scratch)
+  {
+    scratch->next = depend_scratch_pool;
+    depend_scratch_pool = scratch;
+  }
+
+  hb_depend_data_builder_t *depend_data;
+  hb_face_t *face;
+  hb_set_t *glyphs;
+  hb_vector_t<active_glyphs_frame_t> active_glyphs_stack;
+  unsigned active_glyphs_stack_depth = 0;
+  recurse_func_t recurse_func;
+  unsigned nesting_level_left = HB_MAX_NESTING_LEVEL;
+  /* Distinct recursion paths interned over the whole table (not cleared by
+   * reset_recurse_cache), bounding the factorial path blow-up. */
+  unsigned total_recurse_paths = 0;
+  hb_codepoint_t lookup_index = HB_CODEPOINT_INVALID;
+  hb_bit_set_t lookups_seen;
+  hb_vector_t<hb::unique_ptr<hb_set_t>> recurse_sets;
+  hb_hashmap_t<const hb_set_t *, hb_codepoint_t> recurse_set_to_index;
+  hb_hashmap_t<uint64_t, hb_codepoint_t> recurse_path_to_index;
+  hb_codepoint_t recurse_path = 0;
+  hb_hashmap_t<recurse_key_t, bool> completed_recursions;
+  hb_vector_t<hb::unique_ptr<hb_set_t>> glyph_sets;
+  hb_hashmap_t<glyph_set_cache_key_t, hb_codepoint_t> glyph_set_to_index;
+  hb_hashmap_t<uintptr_t, hb_codepoint_t> cached_context_set_indices;
+  hb_hashmap_t<context_set_cache_key_t, hb_codepoint_t> context_set_cache;
+  depend_scratch_t *depend_scratch_pool = nullptr;
+
+  hb_depend_context_t (hb_depend_data_builder_t *depend_data_,
+                       hb_face_t *face_,
+                       hb_set_t *glyphs_)
+                      : depend_data (depend_data_),
+                        face(face_),
+                        glyphs (glyphs_),
+                        recurse_func (nullptr) {}
+  ~hb_depend_context_t ()
+  {
+    while (depend_scratch_pool)
+    {
+      depend_scratch_t *scratch = depend_scratch_pool;
+      depend_scratch_pool = scratch->next;
+      scratch->~depend_scratch_t ();
+      hb_free (scratch);
+    }
+  }
+  void set_recurse_func (recurse_func_t func) { recurse_func = func; }
+};
 
 template <typename set_t>
 struct hb_collect_coverage_context_t :
@@ -434,8 +926,7 @@ struct matcher_t
   may_match_t may_match (hb_glyph_info_t &info,
 			 hb_codepoint_t glyph_data) const
   {
-    if (!(info.mask & mask) ||
-	(per_syllable && syllable && syllable != info.syllable ()))
+    if (!(info.mask & mask))
       return MATCH_NO;
 
     if (match_func)
@@ -481,6 +972,33 @@ struct matcher_t
   const void *match_data = nullptr;
 };
 
+/* A view of 16- or 24-bit glyph IDs or coverage offsets. */
+struct glyph_data_t
+{
+  template <typename T>
+  glyph_data_t (const T *data_) : data (data_)
+#ifndef HB_NO_BEYOND_64K
+                              , wide (sizeof (T) == 3)
+#endif
+  {
+    static_assert (sizeof (T) == 2 || sizeof (T) == 3, "invalid glyph data size");
+  }
+
+  unsigned operator [] (unsigned i) const
+  {
+#ifndef HB_NO_BEYOND_64K
+    if (wide)
+      return ((const HBUINT24 *) data)[i];
+#endif
+    return ((const HBUINT16 *) data)[i];
+  }
+
+  const void *data;
+#ifndef HB_NO_BEYOND_64K
+  bool wide;
+#endif
+};
+
 template <typename context_t>
 struct skipping_iterator_t
 {
@@ -503,20 +1021,15 @@ struct skipping_iterator_t
   {
     matcher.set_match_func (match_func_, match_data_);
   }
-  void set_glyph_data (const HBUINT16 glyph_data[])
+  void set_glyph_data (glyph_data_t glyph_data)
   {
-    match_glyph_data16 = glyph_data;
 #ifndef HB_NO_BEYOND_64K
-    match_glyph_data24 = nullptr;
+    match_glyph_data16 = glyph_data.wide ? nullptr : (const HBUINT16 *) glyph_data.data;
+    match_glyph_data24 = glyph_data.wide ? (const HBUINT24 *) glyph_data.data : nullptr;
+#else
+    match_glyph_data16 = (const HBUINT16 *) glyph_data.data;
 #endif
   }
-#ifndef HB_NO_BEYOND_64K
-  void set_glyph_data (const HBUINT24 glyph_data[])
-  {
-    match_glyph_data16 = nullptr;
-    match_glyph_data24 = glyph_data;
-  }
-#endif
 
 #ifndef HB_OPTIMIZE_SIZE
   HB_ALWAYS_INLINE
@@ -561,6 +1074,11 @@ struct skipping_iterator_t
 #endif
   match_t match (hb_glyph_info_t &info)
   {
+    /* Do not skip glyphs from another syllable. */
+    if (matcher.per_syllable && matcher.syllable &&
+	matcher.syllable != info.syllable ())
+      return NOT_MATCH;
+
     matcher_t::may_skip_t skip = matcher.may_skip (c, info);
     if (unlikely (skip == matcher_t::SKIP_YES))
       return SKIP;
@@ -577,9 +1095,6 @@ struct skipping_iterator_t
     return SKIP;
   }
 
-#ifndef HB_OPTIMIZE_SIZE
-  HB_ALWAYS_INLINE
-#endif
   bool next (unsigned *unsafe_to = nullptr)
   {
     auto *info = c->buffer->info;
@@ -601,6 +1116,11 @@ struct skipping_iterator_t
 	  return false;
 	}
 	case SKIP:
+	  /* Only skipping charges. Flag exhaustion but keep walking (no early
+	   * return), so the loop-end still sets *unsafe_to; the callers that loop
+	   * stop repeated walks once successful clears. */
+	  if (unlikely (--c->buffer->max_ops < 0))
+	    c->buffer->successful = false;
 	  continue;
       }
     }
@@ -608,9 +1128,6 @@ struct skipping_iterator_t
       *unsafe_to = end;
     return false;
   }
-#ifndef HB_OPTIMIZE_SIZE
-  HB_ALWAYS_INLINE
-#endif
   bool prev (unsigned *unsafe_from = nullptr)
   {
     auto *out_info = c->buffer->out_info;
@@ -632,6 +1149,9 @@ struct skipping_iterator_t
 	  return false;
 	}
 	case SKIP:
+	  /* Charged as in next(). */
+	  if (unlikely (--c->buffer->max_ops < 0))
+	    c->buffer->successful = false;
 	  continue;
       }
     }
@@ -681,9 +1201,9 @@ struct hb_ot_apply_context_t :
   typedef return_t (*recurse_func_t) (hb_ot_apply_context_t *c, unsigned int lookup_index);
 
   template <typename T>
-  static inline auto apply_ (const T &obj, hb_ot_apply_context_t *c, hb_priority<1>) HB_RETURN (return_t, obj.apply (c, nullptr) )
+  static auto apply_ (const T &obj, hb_ot_apply_context_t *c, hb_priority<1>) HB_RETURN (return_t, obj.apply (c, nullptr) )
   template <typename T>
-  static inline auto apply_ (const T &obj, hb_ot_apply_context_t *c, hb_priority<0>) HB_RETURN (return_t, obj.apply (c) )
+  static auto apply_ (const T &obj, hb_ot_apply_context_t *c, hb_priority<0>) HB_RETURN (return_t, obj.apply (c) )
   template <typename T>
   return_t dispatch (const T &obj) { return apply_(obj, this, hb_prioritize); }
 
@@ -721,7 +1241,6 @@ struct hb_ot_apply_context_t :
   recurse_func_t recurse_func = nullptr;
   const GDEF &gdef;
   const GDEF::accelerator_t &gdef_accel;
-  const hb_ot_layout_lookup_accelerator_t *lookup_accel = nullptr;
   const ItemVariationStore &var_store;
   hb_scalar_cache_t *var_store_cache;
 
@@ -851,7 +1370,10 @@ struct hb_ot_apply_context_t :
      * match_props has the set index.
      */
     if (match_props & LookupFlag::UseMarkFilteringSet)
-      return gdef_accel.mark_set_covers (match_props >> 16, info->codepoint);
+    {
+      unsigned set_index = match_props >> 16;
+      return gdef_accel.mark_set_covers (set_index, info->codepoint);
+    }
 
     /* The second byte of match_props has the meaning
      * "ignore marks of attachment type different than
@@ -968,11 +1490,21 @@ struct hb_accelerate_subtables_context_t :
        hb_dispatch_context_t<hb_accelerate_subtables_context_t>
 {
   template <typename T>
-  static inline auto apply_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<1>) HB_RETURN (bool, obj->apply (c, external_cache) )
+  static auto collect_second_glyphs_ (const T &obj,
+				      hb_set_digest_t *digest,
+				      hb_priority<1>) HB_RETURN (void, obj.collect_second_glyphs (digest) )
   template <typename T>
-  static inline auto apply_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<0>) HB_RETURN (bool, obj->apply (c) )
+  static void collect_second_glyphs_ (const T &obj HB_UNUSED,
+				      hb_set_digest_t *digest,
+				      hb_priority<0>)
+  { *digest = hb_set_digest_t::full (); }
+
   template <typename T>
-  static inline bool apply_to (const void *obj, hb_ot_apply_context_t *c, void *external_cache)
+  static auto apply_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<1>) HB_RETURN (bool, obj->apply (c, external_cache) )
+  template <typename T>
+  static auto apply_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<0>) HB_RETURN (bool, obj->apply (c) )
+  template <typename T>
+  static bool apply_to (const void *obj, hb_ot_apply_context_t *c, void *external_cache)
   {
     const T *typed_obj = (const T *) obj;
     return apply_ (typed_obj, c, external_cache, hb_prioritize);
@@ -980,32 +1512,30 @@ struct hb_accelerate_subtables_context_t :
 
 #ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
   template <typename T>
-  static inline auto apply_cached_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<2>) HB_RETURN (bool, obj->apply_cached (c, external_cache) )
+  static auto apply_cached_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<2>) HB_RETURN (bool, obj->apply_cached (c, external_cache) )
   template <typename T>
-  static inline auto apply_cached_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<1>) HB_RETURN (bool, obj->apply (c, external_cache) )
+  static auto apply_cached_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<1>) HB_RETURN (bool, obj->apply (c, external_cache) )
   template <typename T>
-  static inline auto apply_cached_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<0>) HB_RETURN (bool, obj->apply (c) )
+  static auto apply_cached_ (const T *obj, hb_ot_apply_context_t *c, void *external_cache, hb_priority<0>) HB_RETURN (bool, obj->apply (c) )
   template <typename T>
-  static inline bool apply_cached_to (const void *obj, hb_ot_apply_context_t *c, void *external_cache)
+  static bool apply_cached_to (const void *obj, hb_ot_apply_context_t *c, void *external_cache)
   {
     const T *typed_obj = (const T *) obj;
     return apply_cached_ (typed_obj, c, external_cache, hb_prioritize);
   }
 
   template <typename T>
-  static inline auto cache_func_ (hb_ot_apply_context_t *c,
-				  hb_ot_subtable_cache_op_t op,
-				  hb_priority<1>) HB_RETURN (bool, T::cache_func (c, op) )
+  static auto cache_func_ (hb_ot_apply_context_t *c,
+			   hb_ot_subtable_cache_op_t op,
+			   hb_priority<1>) HB_RETURN (bool, T::cache_func (c, op) )
   template <typename T=void>
-  static inline bool cache_func_ (hb_ot_apply_context_t *c,
-				  hb_ot_subtable_cache_op_t op HB_UNUSED,
-				  hb_priority<0>) { return false; }
+  static bool cache_func_ (hb_ot_apply_context_t *c,
+			   hb_ot_subtable_cache_op_t op HB_UNUSED,
+			   hb_priority<0>) { return false; }
   template <typename Type>
-  static inline bool cache_func_to (hb_ot_apply_context_t *c,
-				    hb_ot_subtable_cache_op_t op)
-  {
-    return cache_func_<Type> (c, op, hb_prioritize);
-  }
+  static bool cache_func_to (hb_ot_apply_context_t *c,
+			     hb_ot_subtable_cache_op_t op)
+  { return cache_func_<Type> (c, op, hb_prioritize); }
 #endif
 
   typedef bool (*hb_apply_func_t) (const void *obj, hb_ot_apply_context_t *c, void *external_cache);
@@ -1040,16 +1570,31 @@ struct hb_accelerate_subtables_context_t :
 #ifdef HB_NO_OT_LAYOUT_LOOKUP_CACHE
     bool apply (hb_ot_apply_context_t *c) const
     {
+      if (unlikely (!c->buffer->successful)) return false;
       return digest.may_have (c->buffer->cur().codepoint) && apply_func (obj, c, nullptr);
+    }
+    bool apply_no_digest (hb_ot_apply_context_t *c) const
+    {
+      return apply_func (obj, c, nullptr);
     }
 #else
     bool apply (hb_ot_apply_context_t *c) const
     {
+      if (unlikely (!c->buffer->successful)) return false;
       return digest.may_have (c->buffer->cur().codepoint) && apply_func (obj, c, external_cache);
     }
     bool apply_cached (hb_ot_apply_context_t *c) const
     {
+      if (unlikely (!c->buffer->successful)) return false;
       return digest.may_have (c->buffer->cur().codepoint) &&  apply_cached_func (obj, c, external_cache);
+    }
+    bool apply_no_digest (hb_ot_apply_context_t *c) const
+    {
+      return apply_func (obj, c, external_cache);
+    }
+    bool apply_cached_no_digest (hb_ot_apply_context_t *c) const
+    {
+      return apply_cached_func (obj, c, external_cache);
     }
 
     bool cache_enter (hb_ot_apply_context_t *c) const
@@ -1089,6 +1634,8 @@ struct hb_accelerate_subtables_context_t :
   template <typename T>
   return_t dispatch (const T &obj)
   {
+    collect_second_glyphs_ (obj, &digest_second, hb_prioritize);
+
 #ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
     void *external_cache = nullptr;
     if (i < 8)
@@ -1132,6 +1679,7 @@ struct hb_accelerate_subtables_context_t :
 
   hb_applicable_t *array;
   unsigned i = 0;
+  hb_set_digest_t digest_second;
 
 #ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
   unsigned subtable_cache_user_idx = (unsigned) -1;
@@ -1144,6 +1692,19 @@ typedef bool (*intersects_func_t) (const hb_set_t *glyphs, unsigned value, const
 typedef void (*intersected_glyphs_func_t) (const hb_set_t *glyphs, const void *data, unsigned value, hb_set_t *intersected_glyphs, void *cache);
 typedef void (*collect_glyphs_func_t) (hb_set_t *glyphs, unsigned value, const void *data);
 typedef bool (*match_func_t) (hb_glyph_info_t &info, unsigned value, const void *data);
+typedef unsigned (*get_value_func_t) (hb_glyph_info_t &info, const void *data);
+
+/* One word per RuleSet, summarizing the classes accepted at the first
+ * input position after the current glyph.  Collisions only cause extra work. */
+struct hb_ot_layout_ruleset_digest_t
+{
+  void init () { mask = 0; }
+  void set_full () { mask = (uint64_t) -1; }
+  void add (unsigned value) { mask |= (uint64_t) 1 << (value & 63); }
+  bool may_have (unsigned value) const { return mask & ((uint64_t) 1 << (value & 63)); }
+
+  uint64_t mask;
+};
 
 struct ContextClosureFuncs
 {
@@ -1168,32 +1729,23 @@ static inline bool intersects_glyph (const hb_set_t *glyphs, unsigned value, con
 {
   return glyphs->has (value);
 }
-static inline bool intersects_class (const hb_set_t *glyphs, unsigned value, const void *data, void *cache)
+static inline bool intersects_class (const hb_set_t *glyphs HB_UNUSED, unsigned value, const void *data HB_UNUSED, void *cache)
 {
-  const ClassDef &class_def = *reinterpret_cast<const ClassDef *>(data);
-  hb_map_t *map = (hb_map_t *) cache;
-
-  hb_codepoint_t *cached_v;
-  if (map->has (value, &cached_v))
-    return *cached_v;
-
-  bool v = class_def.intersects_class (glyphs, value);
-  map->set (value, v);
-
-  return v;
+  /* ClassDef::intersects_class() walks the whole ClassDef, so callers collect
+   * ClassDef::intersected_classes() of glyphs into the cache upfront, once. */
+  return reinterpret_cast<const hb_set_t *> (cache)->has (value);
 }
 static inline bool intersects_coverage (const hb_set_t *glyphs, unsigned value, const void *data, void *cache HB_UNUSED)
 {
-  Offset16To<Coverage> coverage;
+  Offset32To<Coverage> coverage;
   coverage = value;
   return (data+coverage).intersects (glyphs);
 }
 
 
-static inline void intersected_glyph (const hb_set_t *glyphs HB_UNUSED, const void *data, unsigned value, hb_set_t *intersected_glyphs, HB_UNUSED void *cache)
+static inline void intersected_glyph (const hb_set_t *glyphs HB_UNUSED, const void *data HB_UNUSED, unsigned value, hb_set_t *intersected_glyphs, HB_UNUSED void *cache)
 {
-  unsigned g = reinterpret_cast<const HBUINT16 *>(data)[value];
-  intersected_glyphs->add (g);
+  intersected_glyphs->add (value);
 }
 
 using intersected_class_cache_t = hb_hashmap_t<unsigned, hb_set_t>;
@@ -1221,22 +1773,21 @@ static inline void intersected_class_glyphs (const hb_set_t *glyphs, const void 
 
 static inline void intersected_coverage_glyphs (const hb_set_t *glyphs, const void *data, unsigned value, hb_set_t *intersected_glyphs, HB_UNUSED void *cache)
 {
-  Offset16To<Coverage> coverage;
+  Offset32To<Coverage> coverage;
   coverage = value;
   (data+coverage).intersect_set (*glyphs, *intersected_glyphs);
 }
 
 
-template <typename HBUINT>
 static inline bool array_is_subset_of (const hb_set_t *glyphs,
 				       unsigned int count,
-				       const HBUINT values[],
+				       glyph_data_t values,
 				       intersects_func_t intersects_func,
 				       const void *intersects_data,
 				       void *cache)
 {
-  for (const auto &_ : + hb_iter (values, count))
-    if (!intersects_func (glyphs, _, intersects_data, cache)) return false;
+  for (unsigned i = 0; i < count; i++)
+    if (!intersects_func (glyphs, values[i], intersects_data, cache)) return false;
   return true;
 }
 
@@ -1250,24 +1801,106 @@ static inline void collect_class (hb_set_t *glyphs, unsigned value, const void *
   const ClassDef &class_def = *reinterpret_cast<const ClassDef *>(data);
   class_def.collect_class (glyphs, value);
 }
+static inline void collect_classes (hb_set_t *glyphs, const hb_set_t &classes, const ClassDef &class_def)
+{
+  if (unlikely (classes.in_error ()))
+    glyphs->err ();
+  class_def.collect_classes (glyphs, classes);
+}
 static inline void collect_coverage (hb_set_t *glyphs, unsigned value, const void *data)
 {
-  Offset16To<Coverage> coverage;
+  Offset32To<Coverage> coverage;
   coverage = value;
   (data+coverage).collect_coverage (glyphs);
 }
-template <typename HBUINT>
+
+inline const hb_set_t *
+hb_depend_context_t::find_or_create_glyph_set (const void *data,
+                                                unsigned value,
+                                                glyph_set_type_t type)
+{
+  /* Class definitions and coverages are immutable for the lifetime of the
+   * context, so their expanded glyph sets can be shared across traversals. */
+  glyph_set_cache_key_t key (data, value, type);
+  hb_codepoint_t *existing = nullptr;
+  if (glyph_set_to_index.has (key, &existing))
+    return glyph_sets[*existing].get ();
+
+  hb_set_t *set = hb_object_create<hb_set_t> ();
+  if (unlikely (!set))
+  {
+    depend_data->fail ();
+    return nullptr;
+  }
+
+  /* A coverage or class range can name far more glyphs than the face has,
+   * and these sets are copied into the graph.  Expand into a temporary,
+   * charged as work, and keep only the face's glyphs in a set sized for
+   * them, charged as memory. */
+  hb_set_t expanded;
+  if (type == GLYPH_SET_SINGLE)
+    set->add (value);
+  else
+  {
+    if (type == GLYPH_SET_COVERAGE)
+      collect_coverage (&expanded, value, data);
+    else
+      collect_class (&expanded, value, data);
+    if (unlikely (!depend_data->charge_set (expanded, HB_BUDGET_4)))
+    {
+      hb_set_destroy (set);
+      return nullptr;
+    }
+    expanded.intersect (*glyphs);
+    set->set (expanded);
+  }
+  if (unlikely (set->in_error () || expanded.in_error () ||
+		!depend_data->charge_set (*set)))
+  {
+    hb_set_destroy (set);
+    depend_data->fail ();
+    return nullptr;
+  }
+
+  hb_codepoint_t index = glyph_sets.length;
+  if (unlikely (!glyph_sets.push_or_fail (hb::unique_ptr<hb_set_t> {set})))
+  {
+    depend_data->fail ();
+    return nullptr;
+  }
+  if (unlikely (!glyph_set_to_index.set (key, index)))
+  {
+    depend_data->fail ();
+    return nullptr;
+  }
+  return glyph_sets[index].get ();
+}
+
+inline hb_codepoint_t
+hb_depend_context_t::find_or_create_cached_context_set (const hb_set_t *set)
+{
+  uintptr_t key = (uintptr_t) set;
+  hb_codepoint_t *existing = nullptr;
+  if (cached_context_set_indices.has (key, &existing))
+    return *existing;
+
+  hb_codepoint_t index = depend_data->find_or_create_context_set (*set);
+  if (unlikely (index == HB_CODEPOINT_INVALID))
+    return HB_CODEPOINT_INVALID;
+  if (unlikely (!cached_context_set_indices.set (key, index)))
+    return depend_data->fail_invalid ();
+  return index;
+}
+
 static inline void collect_array (hb_collect_glyphs_context_t *c HB_UNUSED,
 				  hb_set_t *glyphs,
 				  unsigned int count,
-				  const HBUINT values[],
+				  glyph_data_t values,
 				  collect_glyphs_func_t collect_func,
 				  const void *collect_data)
 {
-  return
-  + hb_iter (values, count)
-  | hb_apply ([&] (const HBUINT &_) { collect_func (glyphs, _, collect_data); })
-  ;
+  for (unsigned i = 0; i < count; i++)
+    collect_func (glyphs, values[i], collect_data);
 }
 
 
@@ -1284,6 +1917,26 @@ static inline bool match_class (hb_glyph_info_t &info, unsigned value, const voi
   const ClassDef &class_def = *reinterpret_cast<const ClassDef *>(data);
   return class_def.get_class (info.codepoint) == value;
 }
+static inline unsigned get_class_value (hb_glyph_info_t &info, const void *data)
+{
+  const ClassDef &class_def = *reinterpret_cast<const ClassDef *> (data);
+  return class_def.get_class (info.codepoint);
+}
+struct match_class_cache_data_t
+{
+  const ClassDef *class_def;
+  hb_ot_layout_mapping_cache_t *cache;
+};
+static inline bool match_class_cache (hb_glyph_info_t &info, unsigned value, const void *data)
+{
+  const auto &cache_data = *reinterpret_cast<const match_class_cache_data_t *> (data);
+  return cache_data.class_def->get_class (info.codepoint, cache_data.cache) == value;
+}
+static inline unsigned get_class_cache_value (hb_glyph_info_t &info, const void *data)
+{
+  const auto &cache_data = *reinterpret_cast<const match_class_cache_data_t *> (data);
+  return cache_data.class_def->get_class (info.codepoint, cache_data.cache);
+}
 static inline unsigned get_class_cached (const ClassDef &class_def, hb_glyph_info_t &info)
 {
   unsigned klass = info.syllable();
@@ -1298,6 +1951,11 @@ static inline bool match_class_cached (hb_glyph_info_t &info, unsigned value, co
 {
   const ClassDef &class_def = *reinterpret_cast<const ClassDef *>(data);
   return get_class_cached (class_def, info) == value;
+}
+static inline unsigned get_class_cached_value (hb_glyph_info_t &info, const void *data)
+{
+  const ClassDef &class_def = *reinterpret_cast<const ClassDef *> (data);
+  return get_class_cached (class_def, info);
 }
 static inline unsigned get_class_cached1 (const ClassDef &class_def, hb_glyph_info_t &info)
 {
@@ -1329,17 +1987,21 @@ static inline bool match_class_cached2 (hb_glyph_info_t &info, unsigned value, c
   const ClassDef &class_def = *reinterpret_cast<const ClassDef *>(data);
   return get_class_cached2 (class_def, info) == value;
 }
+static inline unsigned get_class_cached2_value (hb_glyph_info_t &info, const void *data)
+{
+  const ClassDef &class_def = *reinterpret_cast<const ClassDef *> (data);
+  return get_class_cached2 (class_def, info);
+}
 static inline bool match_coverage (hb_glyph_info_t &info, unsigned value, const void *data)
 {
-  Offset16To<Coverage> coverage;
+  Offset32To<Coverage> coverage;
   coverage = value;
   return (data+coverage).get_coverage (info.codepoint) != NOT_COVERED;
 }
 
-template <typename HBUINT>
 static inline bool would_match_input (hb_would_apply_context_t *c,
 				      unsigned int count, /* Including the first glyph (not matched) */
-				      const HBUINT input[], /* Array of input values--start with second glyph */
+				      glyph_data_t input, /* Array of input values--start with second glyph */
 				      match_func_t match_func,
 				      const void *match_data)
 {
@@ -1356,13 +2018,14 @@ static inline bool would_match_input (hb_would_apply_context_t *c,
 
   return true;
 }
-template <typename HBUINT>
 #ifndef HB_OPTIMIZE_SIZE
 HB_ALWAYS_INLINE
+#else
+inline
 #endif
 static bool match_input (hb_ot_apply_context_t *c,
 			 unsigned int count, /* Including the first glyph (not matched) */
-			 const HBUINT input[], /* Array of input values--start with second glyph */
+			 glyph_data_t input, /* Array of input values--start with second glyph */
 			 match_func_t match_func,
 			 const void *match_data,
 			 unsigned int *end_position,
@@ -1465,6 +2128,12 @@ static bool match_input (hb_ot_apply_context_t *c,
 	    j--;
 	  }
 
+	  /* The walk covers every glyph of the ligature, and each match
+	   * attempt repeats it, so it is charged. */
+	  buffer->max_ops -= (int) (buffer->out_len - j);
+	  if (unlikely (buffer->max_ops < 0))
+	    buffer->successful = false;
+
 	  if (found && skippy_iter.may_skip (out[j]) == matcher_t::SKIP_YES)
 	    ligbase = LIGBASE_MAY_SKIP;
 	  else
@@ -1484,7 +2153,7 @@ static bool match_input (hb_ot_apply_context_t *c,
 	return_trace (false);
     }
 
-    total_component_count += _hb_glyph_info_get_lig_num_comps (&buffer->info[skippy_iter.idx]);
+    total_component_count += _hb_glyph_info_get_lig_num_comps_in_ligation (&buffer->info[skippy_iter.idx]);
   }
 
   *end_position = skippy_iter.idx + 1;
@@ -1588,7 +2257,7 @@ static inline bool ligate_input (hb_ot_apply_context_t *c,
     }
 
     last_lig_id = _hb_glyph_info_get_lig_id (&buffer->cur());
-    last_num_components = _hb_glyph_info_get_lig_num_comps (&buffer->cur());
+    last_num_components = _hb_glyph_info_get_lig_num_comps_in_ligation (&buffer->cur());
     components_so_far += last_num_components;
 
     /* Skip the base glyph */
@@ -1598,7 +2267,8 @@ static inline bool ligate_input (hb_ot_apply_context_t *c,
   if (!is_mark_ligature && last_lig_id)
   {
     /* Re-adjust components for any marks following. */
-    for (unsigned i = buffer->idx; i < buffer->len; ++i)
+    unsigned i = buffer->idx;
+    for (; i < buffer->len; ++i)
     {
       if (last_lig_id != _hb_glyph_info_get_lig_id (&buffer->info[i])) break;
 
@@ -1610,17 +2280,23 @@ static inline bool ligate_input (hb_ot_apply_context_t *c,
 			      hb_min (this_comp, last_num_components);
       _hb_glyph_info_set_lig_props_for_mark (&buffer->info[i], lig_id, new_lig_comp);
     }
+    /* The marks are rewritten again by the next ligation, so a run of
+     * ligatures over the same marks is quadratic; charge the walk. */
+    buffer->max_ops -= (int) (i - buffer->idx);
+    if (unlikely (buffer->max_ops < 0))
+      buffer->successful = false;
   }
   return_trace (true);
 }
 
-template <typename HBUINT>
 #ifndef HB_OPTIMIZE_SIZE
 HB_ALWAYS_INLINE
+#else
+inline
 #endif
 static bool match_backtrack (hb_ot_apply_context_t *c,
 			     unsigned int count,
-			     const HBUINT backtrack[],
+			     glyph_data_t backtrack,
 			     match_func_t match_func,
 			     const void *match_data,
 			     unsigned int *match_start)
@@ -1652,13 +2328,14 @@ static bool match_backtrack (hb_ot_apply_context_t *c,
   return_trace (true);
 }
 
-template <typename HBUINT>
 #ifndef HB_OPTIMIZE_SIZE
 HB_ALWAYS_INLINE
+#else
+inline
 #endif
 static bool match_lookahead (hb_ot_apply_context_t *c,
 			     unsigned int count,
-			     const HBUINT lookahead[],
+			     glyph_data_t lookahead,
 			     match_func_t match_func,
 			     const void *match_data,
 			     unsigned int start_index,
@@ -1720,9 +2397,9 @@ struct LookupRecord
   DEFINE_SIZE_STATIC (4);
 };
 
-static unsigned serialize_lookuprecord_array (hb_serialize_context_t *c,
-					      const hb_array_t<const LookupRecord> lookupRecords,
-					      const hb_map_t *lookup_map)
+static inline unsigned serialize_lookuprecord_array (hb_serialize_context_t *c,
+						     const hb_array_t<const LookupRecord> lookupRecords,
+						     const hb_map_t *lookup_map)
 {
   unsigned count = 0;
   for (const LookupRecord& r : lookupRecords)
@@ -1740,9 +2417,47 @@ static unsigned serialize_lookuprecord_array (hb_serialize_context_t *c,
 
 enum ContextFormat { SimpleContext = 1, ClassBasedContext = 2, CoverageBasedContext = 3 };
 
-template <typename HBUINT>
-static void context_closure_recurse_lookups (hb_closure_context_t *c,
-					     unsigned inputCount, const HBUINT input[],
+static inline const hb_set_t *
+depend_position_glyphs (hb_depend_context_t *c,
+			ContextFormat context_format,
+			const void *data,
+			unsigned value,
+			bool filter_class_by_parent,
+			hb_set_t *scratch,
+			hb_vector_t<unsigned> *compact_workspace = nullptr)
+{
+  switch (context_format)
+  {
+    case ContextFormat::SimpleContext:
+      return c->find_or_create_glyph_set (nullptr, value,
+                                           hb_depend_context_t::GLYPH_SET_SINGLE);
+    case ContextFormat::ClassBasedContext:
+    {
+      const hb_set_t *class_set = c->find_or_create_glyph_set (
+        data, value, hb_depend_context_t::GLYPH_SET_CLASS);
+      if (unlikely (!class_set))
+	return nullptr;
+      if (!filter_class_by_parent)
+	return class_set;
+      scratch->set (*class_set);
+      scratch->intersect (c->parent_active_glyphs (), compact_workspace);
+      break;
+    }
+    case ContextFormat::CoverageBasedContext:
+      return c->find_or_create_glyph_set (
+        data, value, hb_depend_context_t::GLYPH_SET_COVERAGE);
+  }
+
+  if (unlikely (scratch->in_error ()))
+  {
+    c->depend_data->fail ();
+    return nullptr;
+  }
+  return scratch;
+}
+
+static inline void context_closure_recurse_lookups (hb_closure_context_t *c,
+					     unsigned inputCount, glyph_data_t input,
 					     unsigned lookupCount,
 					     const LookupRecord lookupRecord[] /* Array of LookupRecords--in design order */,
 					     unsigned value,
@@ -1779,17 +2494,10 @@ static void context_closure_recurse_lookups (hb_closure_context_t *c,
         }
       }
       else
-      {
-        const void *input_data = input;
-        unsigned input_value = seqIndex - 1;
-        if (context_format != ContextFormat::SimpleContext)
-        {
-          input_data = data;
-          input_value = input[seqIndex - 1];
-        }
-
-        intersected_glyphs_func (c->glyphs, input_data, input_value, &pos_glyphs, cache);
-      }
+        /* input is a width-erased glyph_data_t view, so input[seqIndex - 1]
+         * resolves the value at the right width for every format (glyph id
+         * for glyph-based rules, class/coverage index otherwise). */
+        intersected_glyphs_func (c->glyphs, data, input[seqIndex - 1], &pos_glyphs, cache);
     }
 
     covered_seq_indicies.add (seqIndex);
@@ -1809,6 +2517,287 @@ static void context_closure_recurse_lookups (hb_closure_context_t *c,
     c->recurse (lookupRecord[i].lookupListIndex, &covered_seq_indicies, seqIndex, endIndex);
 
     c->pop_cur_done_glyphs ();
+  }
+}
+
+static bool
+context_depend_sets_are_cached (hb_depend_context_t *c,
+				unsigned input_count,
+				unsigned lookup_count,
+				const LookupRecord lookup_records[],
+				const void *rule,
+				unsigned value,
+				ContextFormat context_format,
+				const void *data,
+				hb_vector_t<hb_codepoint_t> *cached_context_sets)
+{
+  hb_codepoint_t active_idx = HB_CODEPOINT_INVALID;
+  bool have_active_idx = false;
+  for (unsigned i = 0; i < lookup_count; i++)
+  {
+    if (lookup_records[i].sequenceIndex >= input_count)
+      continue;
+
+    if (!have_active_idx)
+    {
+      if (unlikely (!c->get_parent_active_glyphs_index (&active_idx)))
+	return false;
+      have_active_idx = true;
+    }
+
+    hb_depend_context_t::context_set_cache_key_t key (
+      rule, &lookup_records[i], data, active_idx, value, context_format);
+    hb_codepoint_t *cached_context_set = nullptr;
+    if (!c->context_set_cache.has (key, &cached_context_set))
+      return false;
+    if (unlikely (!cached_context_sets->push_or_fail (*cached_context_set)))
+      return c->depend_data->fail ();
+  }
+  /* A rule with no valid records has no cache entries, and its preparation
+   * can still allocate dependency sets in an observable order. */
+  return have_active_idx;
+}
+
+static inline void context_depend_recurse_lookups (hb_depend_context_t *c,
+					     unsigned inputCount, glyph_data_t input,
+					     unsigned lookupCount,
+					     const LookupRecord lookupRecord[] /* Array of LookupRecords--in design order */,
+					     const void *rule,
+					     unsigned value,
+					     ContextFormat context_format,
+					     const void *data,
+					     intersected_glyphs_func_t intersected_glyphs_func,
+					     void *cache,
+					     const hb_set_t &preliminary_context,
+					     const hb_vector_t<const hb_set_t *> *input_position_glyphs,
+					     const hb_vector_t<hb_codepoint_t> *cached_context_sets,
+					     hb_depend_context_t::depend_scratch_t *scratch)
+{
+  /* For depend graph extraction, we filter active glyphs by InputCoverage constraints
+   * (same as closure), but we do NOT do sequential accumulation of outputs.
+   *
+   * - Position filtering (InputCoverage): Required. The contextual rule can only match
+   *   glyphs in its InputCoverage. Edges for other glyphs are spurious.
+   * - Sequential accumulation: Not done. We want ALL possible edges, so we don't
+   *   limit later lookups based on outputs from earlier lookups in the same rule. */
+
+  /* Sequence positions are tracked in one allocation-free bit page below.
+   * A rule longer than HB_MAX_CONTEXT_LENGTH never applies during shaping
+   * (the apply path rejects it), so skip it here instead of running past
+   * the fixed page in add_range(). */
+  if (unlikely (inputCount > HB_MAX_CONTEXT_LENGTH))
+    return;
+
+  hb_bit_page_t covered_seq_indices;
+  hb_set_t &pos_glyphs = scratch->pos_glyphs;
+  hb_set_t &position_context = scratch->position_context;
+  hb_set_t &disjunctive_indices = scratch->disjunctive_indices;
+  hb_set_t &filtered_disjunctive_indices = scratch->filtered_disjunctive_indices;
+  unsigned cached_context_index = 0;
+  for (unsigned int i = 0; i < lookupCount; i++)
+  {
+    unsigned seqIndex = lookupRecord[i].sequenceIndex;
+    if (seqIndex >= inputCount)
+      continue;
+
+    hb_depend_context_t::context_set_cache_key_t context_cache_key;
+    if (unlikely (!c->get_context_set_cache_key (rule, &lookupRecord[i], data, value,
+						 context_format, &context_cache_key)))
+      return;
+
+    hb_codepoint_t context_set_idx;
+    hb_codepoint_t *cached_context_set_idx;
+    if (cached_context_sets)
+      context_set_idx = (*cached_context_sets)[cached_context_index++];
+    else if (c->context_set_cache.has (context_cache_key, &cached_context_set_idx))
+      context_set_idx = *cached_context_set_idx;
+    else
+    {
+      if (unlikely (!input_position_glyphs))
+      {
+	c->depend_data->fail ();
+	return;
+      }
+
+      /* Build position-specific context_set for this lookup. */
+      position_context.clear ();  // Will hold direct glyphs
+      disjunctive_indices.clear ();  // Will hold encoded set references
+      filtered_disjunctive_indices.clear ();
+
+      /* Process preliminary_context in one pass. */
+      hb_codepoint_t elem = HB_SET_VALUE_INVALID;
+      while (preliminary_context.next (&elem)) {
+	if (!(elem & HB_DEPEND_CONTEXT_SET_FLAG)) {
+	  /* Direct glyph */
+	  position_context.add (elem);
+	} else {
+	  /* Encoded set reference - defer processing until we have all direct requirements */
+	  disjunctive_indices.add (elem);
+	}
+      }
+
+      /* Add singleton glyphs from OTHER input positions. */
+      for (unsigned j = 0; j < input_position_glyphs->length; j++) {
+	if (j != seqIndex && (*input_position_glyphs)[j]->get_population () == 1) {
+	  position_context.add ((*input_position_glyphs)[j]->get_min ());
+	}
+      }
+
+      /* Now position_context has all direct requirements.
+       * Process deferred encoded sets and filter them. */
+      elem = HB_SET_VALUE_INVALID;
+      while (disjunctive_indices.next (&elem)) {
+	hb_codepoint_t set_idx = elem & 0x7FFFFFFF;
+	const hb_set_t *original_set = c->depend_data->get_set_from_index (set_idx);
+	if (unlikely (!original_set)) continue;
+
+	/* Dependency context sets are never inverted. */
+	if (!original_set->intersects (position_context)) {
+	  /* No overlap with position_context - add full requirement */
+	  filtered_disjunctive_indices.add (elem);
+	}
+	/* Otherwise: position_context intersects with original_set.
+	 * Since disjunctive requirements need only ONE glyph from the set,
+	 * and position_context already has a glyph from this set, the
+	 * requirement is satisfied - no need to add anything. */
+      }
+
+      /* Process non-singleton input positions. */
+      for (unsigned j = 0; j < input_position_glyphs->length; j++) {
+	if (j != seqIndex && (*input_position_glyphs)[j]->get_population () > 1) {
+	  /* Input-position sets are also never inverted. */
+	  if (!(*input_position_glyphs)[j]->intersects (position_context)) {
+	    /* No overlap with position_context - add full requirement */
+	    bool cached_set = context_format == ContextFormat::CoverageBasedContext ||
+			      (context_format == ContextFormat::ClassBasedContext && j != 0);
+	    hb_codepoint_t idx = cached_set
+	      ? c->find_or_create_cached_context_set ((*input_position_glyphs)[j])
+	      : c->depend_data->find_or_create_context_set (*(*input_position_glyphs)[j]);
+	    if (unlikely (idx == HB_CODEPOINT_INVALID))
+	      return;
+	    filtered_disjunctive_indices.add (HB_DEPEND_CONTEXT_SET_FLAG | idx);
+	  }
+	  /* Otherwise: position_context intersects, requirement satisfied */
+	}
+      }
+
+      /* Combine direct + disjunctive. */
+      position_context.union_ (filtered_disjunctive_indices);
+      if (unlikely (position_context.in_error () ||
+		    filtered_disjunctive_indices.in_error ()))
+      {
+	c->depend_data->fail ();
+	return;
+      }
+
+      context_set_idx = position_context.is_empty ()
+	? HB_CODEPOINT_INVALID
+	: c->depend_data->find_or_create_context_set (position_context);
+      if (unlikely (!position_context.is_empty () &&
+		    context_set_idx == HB_CODEPOINT_INVALID))
+	return;
+
+      if (unlikely (!c->context_set_cache.set (context_cache_key, context_set_idx)))
+      {
+	c->depend_data->fail ();
+	return;
+      }
+    }
+
+    /* Save outer context to restore after this lookup. When a contextual lookup
+     * calls another contextual lookup, we want each lookup in this rule to see
+     * the same outer context, not context from a sibling lookup. */
+    hb_codepoint_t saved_context_set_index = c->depend_data->current_context_set_index;
+    hb_subset_depend_edge_flags_t saved_edge_flags = c->depend_data->current_edge_flags;
+
+    /* Detect nested contextual: if we already have a context set, we're inside
+     * an outer contextual rule that called this one. The outer context will be
+     * lost, so edges created here may over-approximate. */
+    bool nested_contextual = (saved_context_set_index != HB_CODEPOINT_INVALID);
+
+    /* Set for this position's edges */
+    c->depend_data->current_context_set_index = context_set_idx;
+
+    /* Mark edges from multi-position rules (inputCount > 1) as potentially
+     * over-approximate. Depend extraction records edges based on what glyphs
+     * COULD be at each position per the static input coverage/class. But during
+     * closure computation, lookups within the rule are applied sequentially:
+     * lookups at earlier positions may transform later positions, and multiple
+     * lookups at the same position may interact (one produces a glyph, another
+     * immediately consumes it as an "intermediate"). So a glyph matching the
+     * coverage might not persist at that position when closure traverses. */
+    c->depend_data->current_edge_flags = HB_SUBSET_DEPEND_EDGE_FLAG_NONE;
+    if (inputCount > 1) {
+      c->depend_data->current_edge_flags |= HB_SUBSET_DEPEND_EDGE_FLAG_FROM_CONTEXT_POSITION;
+    }
+    if (nested_contextual) {
+      c->depend_data->current_edge_flags |= HB_SUBSET_DEPEND_EDGE_FLAG_FROM_NESTED_CONTEXT;
+    }
+
+    bool has_pos_glyphs = false;
+
+    if (!covered_seq_indices.has (seqIndex))
+    {
+      has_pos_glyphs = true;
+      pos_glyphs.clear ();
+      if (seqIndex == 0)
+      {
+        switch (context_format) {
+        case ContextFormat::SimpleContext:
+          pos_glyphs.add (value);
+          break;
+        case ContextFormat::ClassBasedContext:
+          intersected_glyphs_func (&c->parent_active_glyphs (), data, value, &pos_glyphs, cache);
+          break;
+        case ContextFormat::CoverageBasedContext:
+          pos_glyphs.set (c->parent_active_glyphs ());
+          break;
+        }
+      }
+      else
+        /* input is a width-erased glyph_data_t view, so input[seqIndex - 1]
+         * resolves the value at the right width for every format (glyph id
+         * for glyph-based rules, class/coverage index otherwise). */
+        intersected_glyphs_func (c->glyphs, data, input[seqIndex - 1], &pos_glyphs, cache);
+    }
+
+    covered_seq_indices.add (seqIndex);
+    if (has_pos_glyphs)
+    {
+      hb_codepoint_t active_idx = HB_CODEPOINT_INVALID;
+      if (context_format == ContextFormat::SimpleContext)
+      {
+	hb_codepoint_t glyph = seqIndex ? pos_glyphs.get_min () : value;
+	if (likely (glyph < hb_depend_context_t::SINGLE_GLYPH_ACTIVE_FLAG))
+	  active_idx = glyph | hb_depend_context_t::SINGLE_GLYPH_ACTIVE_FLAG;
+      }
+      hb_set_t *cur_active_glyphs = c->push_cur_active_glyphs (active_idx);
+      if (unlikely (!cur_active_glyphs))
+      {
+	c->depend_data->current_context_set_index = saved_context_set_index;
+	c->depend_data->current_edge_flags = saved_edge_flags;
+	return;
+      }
+      *cur_active_glyphs = std::move (pos_glyphs);
+    }
+    else if (unlikely (!c->push_root_active_glyphs ()))
+    {
+      c->depend_data->current_context_set_index = saved_context_set_index;
+      c->depend_data->current_edge_flags = saved_edge_flags;
+      return;
+    }
+
+    unsigned endIndex = inputCount;
+    if (context_format == ContextFormat::CoverageBasedContext)
+      endIndex += 1;
+
+    c->recurse (lookupRecord[i].lookupListIndex, &covered_seq_indices, seqIndex, endIndex);
+    c->pop_cur_done_glyphs ();
+
+    /* Restore outer context after this lookup, so subsequent lookups in this
+     * rule see the original context rather than this lookup's context. */
+    c->depend_data->current_context_set_index = saved_context_set_index;
+    c->depend_data->current_edge_flags = saved_edge_flags;
   }
 }
 
@@ -1844,15 +2833,23 @@ static inline void apply_lookup (hb_ot_apply_context_t *c,
 
   for (unsigned int i = 0; i < lookupCount && buffer->successful; i++)
   {
+    /* A record that recurses is charged by recurse(); the ones skipped
+     * here are charged too, as a rule can carry up to 65535 of them. */
     unsigned int idx = lookupRecord[i].sequenceIndex;
     if (idx >= count)
+    {
+      if (unlikely (--buffer->max_ops < 0)) buffer->successful = false;
       continue;
+    }
 
     unsigned int orig_len = buffer->backtrack_len () + buffer->lookahead_len ();
 
     /* This can happen if earlier recursed lookups deleted many entries. */
     if (unlikely (c->match_positions.arrayZ[idx] >= orig_len))
+    {
+      if (unlikely (--buffer->max_ops < 0)) buffer->successful = false;
       continue;
+    }
 
     if (unlikely (!buffer->move_to (c->match_positions.arrayZ[idx])))
       break;
@@ -1865,22 +2862,24 @@ static inline void apply_lookup (hb_ot_apply_context_t *c,
       if (buffer->have_output)
         c->buffer->sync_so_far ();
       c->buffer->message (c->font,
-			  "recursing to lookup %u at %u",
+			  "start recursing to lookup %u at %u",
 			  (unsigned) lookupRecord[i].lookupListIndex,
 			  buffer->idx);
     }
 
-    if (!c->recurse (lookupRecord[i].lookupListIndex))
-      continue;
+    bool ret = c->recurse (lookupRecord[i].lookupListIndex);
 
     if (HB_BUFFER_MESSAGE_MORE && c->buffer->messaging ())
     {
       if (buffer->have_output)
         c->buffer->sync_so_far ();
       c->buffer->message (c->font,
-			  "recursed to lookup %u",
+			  "end recursing to lookup %u",
 			  (unsigned) lookupRecord[i].lookupListIndex);
     }
+
+    if (!ret)
+      continue;
 
     unsigned int new_len = buffer->backtrack_len () + buffer->lookahead_len ();
     int delta = new_len - orig_len;
@@ -1976,6 +2975,8 @@ struct ContextClosureLookupContext
   void *intersected_glyphs_cache;
 };
 
+typedef ContextClosureLookupContext ContextDependLookupContext;
+
 struct ContextCollectGlyphsLookupContext
 {
   ContextCollectGlyphsFuncs funcs;
@@ -1986,12 +2987,12 @@ struct ContextApplyLookupContext
 {
   ContextApplyFuncs funcs;
   const void *match_data;
+  get_value_func_t get_value;
 };
 
-template <typename HBUINT>
 static inline bool context_intersects (const hb_set_t *glyphs,
 				       unsigned int inputCount, /* Including the first glyph (not matched) */
-				       const HBUINT input[], /* Array of input values--start with second glyph */
+				       glyph_data_t input, /* Array of input values--start with second glyph */
 				       ContextClosureLookupContext &lookup_context)
 {
   return array_is_subset_of (glyphs,
@@ -2001,15 +3002,16 @@ static inline bool context_intersects (const hb_set_t *glyphs,
 			     lookup_context.intersects_cache);
 }
 
-template <typename HBUINT>
 static inline void context_closure_lookup (hb_closure_context_t *c,
 					   unsigned int inputCount, /* Including the first glyph (not matched) */
-					   const HBUINT input[], /* Array of input values--start with second glyph */
+					   glyph_data_t input, /* Array of input values--start with second glyph */
 					   unsigned int lookupCount,
 					   const LookupRecord lookupRecord[],
 					   unsigned value, /* Index of first glyph in Coverage or Class value in ClassDef table */
 					   ContextClosureLookupContext &lookup_context)
 {
+  if (unlikely (!c->spend_budget (HB_BUDGET_1, inputCount + lookupCount))) return;
+
   if (context_intersects (c->glyphs,
 			  inputCount, input,
 			  lookup_context))
@@ -2023,10 +3025,88 @@ static inline void context_closure_lookup (hb_closure_context_t *c,
 				     lookup_context.intersected_glyphs_cache);
 }
 
-template <typename HBUINT>
+static inline void context_depend_lookup (hb_depend_context_t *c,
+					  unsigned int inputCount, /* Including the first glyph (not matched) */
+					  glyph_data_t input, /* Array of input values--start with second glyph */
+					  unsigned int lookupCount,
+					  const LookupRecord lookupRecord[],
+					  const void *rule,
+					  unsigned value, /* Index of first glyph in Coverage or Class value in ClassDef table */
+					  ContextDependLookupContext &lookup_context)
+{
+  if (!context_intersects (c->glyphs,
+			   inputCount, input,
+			   lookup_context))
+    return;
+
+  hb_depend_context_t::depend_scratch_t *scratch = c->acquire_depend_scratch ();
+  if (unlikely (!scratch))
+    return;
+  HB_SCOPE_GUARD (c->release_depend_scratch (scratch));
+
+  bool context_sets_cached = context_depend_sets_are_cached (
+    c, inputCount, lookupCount, lookupRecord, rule, value,
+    lookup_context.context_format, lookup_context.intersects_data,
+    &scratch->cached_context_sets);
+  if (unlikely (!c->depend_data->successful))
+    return;
+
+  /* Build preliminary_context (empty for ContextSubst - no backtrack/lookahead) */
+  hb_set_t &preliminary_context = scratch->preliminary_context;
+
+  /* Build glyph sets for ALL input positions */
+  hb_set_t &position_scratch = scratch->position_scratch;
+  hb_vector_t<const hb_set_t *> &input_position_glyphs = scratch->input_position_glyphs;
+
+  /* Cached labels no longer need the expanded input-position sets. */
+  if (!context_sets_cached)
+  {
+    /* Position 0 (Coverage glyph) — must be in both the class AND the
+     * coverage, so intersect with parent_active_glyphs (= coverage ∩ glyphs
+     * set by the ContextFormat2/3 caller). */
+    const hb_set_t *pos0_glyphs = depend_position_glyphs (
+      c, lookup_context.context_format, lookup_context.intersects_data, value,
+      true, &position_scratch, &scratch->compact_workspace);
+    if (unlikely (!pos0_glyphs ||
+		  !input_position_glyphs.push_or_fail (pos0_glyphs)))
+    {
+      c->depend_data->fail ();
+      return;
+    }
+
+    /* Positions 1+ (Input array) */
+    for (unsigned i = 0; i + 1 < inputCount; i++)
+    {
+      const hb_set_t *pos_glyphs = depend_position_glyphs (
+	c, lookup_context.context_format, lookup_context.intersects_data,
+	input[i], false, &position_scratch);
+      if (unlikely (!pos_glyphs ||
+		    !input_position_glyphs.push_or_fail (pos_glyphs)))
+      {
+	c->depend_data->fail ();
+	return;
+      }
+    }
+  }
+
+  context_depend_recurse_lookups (c,
+				  inputCount, input,
+				  lookupCount, lookupRecord,
+				  rule,
+				  value,
+				  lookup_context.context_format,
+				  lookup_context.intersects_data,
+				  lookup_context.funcs.intersected_glyphs,
+				  lookup_context.intersected_glyphs_cache,
+				  preliminary_context,
+				  context_sets_cached ? nullptr : &input_position_glyphs,
+				  context_sets_cached ? &scratch->cached_context_sets : nullptr,
+				  scratch);
+}
+
 static inline void context_collect_glyphs_lookup (hb_collect_glyphs_context_t *c,
 						  unsigned int inputCount, /* Including the first glyph (not matched) */
-						  const HBUINT input[], /* Array of input values--start with second glyph */
+						  glyph_data_t input, /* Array of input values--start with second glyph */
 						  unsigned int lookupCount,
 						  const LookupRecord lookupRecord[],
 						  ContextCollectGlyphsLookupContext &lookup_context)
@@ -2038,10 +3118,9 @@ static inline void context_collect_glyphs_lookup (hb_collect_glyphs_context_t *c
 		   lookupCount, lookupRecord);
 }
 
-template <typename HBUINT>
 static inline bool context_would_apply_lookup (hb_would_apply_context_t *c,
 					       unsigned int inputCount, /* Including the first glyph (not matched) */
-					       const HBUINT input[], /* Array of input values--start with second glyph */
+					       glyph_data_t input, /* Array of input values--start with second glyph */
 					       unsigned int lookupCount HB_UNUSED,
 					       const LookupRecord lookupRecord[] HB_UNUSED,
 					       const ContextApplyLookupContext &lookup_context)
@@ -2051,15 +3130,15 @@ static inline bool context_would_apply_lookup (hb_would_apply_context_t *c,
 			    lookup_context.funcs.match, lookup_context.match_data);
 }
 
-template <typename HBUINT>
 static inline bool context_apply_lookup (hb_ot_apply_context_t *c,
 					 unsigned int inputCount, /* Including the first glyph (not matched) */
-					 const HBUINT input[], /* Array of input values--start with second glyph */
+					 glyph_data_t input, /* Array of input values--start with second glyph */
 					 unsigned int lookupCount,
 					 const LookupRecord lookupRecord[],
 					 const ContextApplyLookupContext &lookup_context)
 {
   if (unlikely (inputCount > HB_MAX_CONTEXT_LENGTH)) return false;
+  if (unlikely (!c->buffer->successful)) return false;
 
   unsigned match_end = 0;
   bool ret = false;
@@ -2112,14 +3191,25 @@ static inline bool context_cache_func (hb_ot_apply_context_t *c, hb_ot_subtable_
 template <typename Types>
 struct Rule
 {
-  template <typename T>
-  friend struct RuleSet;
+  template <typename SetTypes, typename RuleType>
+  friend struct RuleSetOf;
 
   bool intersects (const hb_set_t *glyphs, ContextClosureLookupContext &lookup_context) const
   {
     return context_intersects (glyphs,
 			       inputCount, inputZ.arrayZ,
 			       lookup_context);
+  }
+
+  void depend (hb_depend_context_t *c, unsigned value, ContextDependLookupContext &lookup_context) const
+  {
+    const auto &lookupRecord = StructAfter<UnsizedArrayOf<LookupRecord>>
+					   (inputZ.as_array ((inputCount ? inputCount - 1 : 0)));
+    context_depend_lookup (c,
+			   inputCount, inputZ.arrayZ,
+			   lookupCount, lookupRecord.arrayZ,
+			   this,
+			   value, lookup_context);
   }
 
   void closure (hb_closure_context_t *c, unsigned value, ContextClosureLookupContext &lookup_context) const
@@ -2156,6 +3246,24 @@ struct Rule
 				   lookup_context);
   }
 
+  void collect_second_glyphs (hb_set_digest_t *digest,
+			      hb_set_t *classes = nullptr) const
+  {
+    if (inputCount <= 1)
+    {
+      *digest = hb_set_digest_t::full ();
+      return;
+    }
+
+    unsigned second = inputZ.arrayZ[0];
+    if (!classes)
+      digest->add (second);
+    else if (!second)
+      *digest = hb_set_digest_t::full ();
+    else
+      classes->add (second);
+  }
+
   bool would_apply (hb_would_apply_context_t *c,
 		    const ContextApplyLookupContext &lookup_context) const
   {
@@ -2188,7 +3296,7 @@ struct Rule
     const auto input = inputZ.as_array (inputCount - 1);
     for (const auto org : input)
     {
-      HBUINT16 d;
+      typename Types::HBUINT d;
       d = input_mapping->get (org);
       c->copy (d);
     }
@@ -2208,7 +3316,7 @@ struct Rule
     if (unlikely (!inputCount)) return_trace (false);
     const auto input = inputZ.as_array (inputCount - 1);
 
-    const hb_map_t *mapping = klass_map == nullptr ? c->plan->glyph_map : klass_map;
+    const hb_map_t *mapping = klass_map == nullptr ? &c->plan->glyph_map_gsub : klass_map;
     if (!hb_all (input, mapping)) return_trace (false);
     return_trace (serialize (c->serializer, mapping, lookup_map));
   }
@@ -2239,19 +3347,40 @@ struct Rule
   DEFINE_SIZE_ARRAY (4, inputZ);
 };
 
-template <typename Types>
-struct RuleSet
+template <typename Types, typename RuleType>
+struct RuleSetOf
 {
-  using Rule = OT::Rule<Types>;
-
   bool intersects (const hb_set_t *glyphs,
 		   ContextClosureLookupContext &lookup_context) const
   {
     return
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_map ([&] (const Rule &_) { return _.intersects (glyphs, lookup_context); })
+    | hb_map ([&] (const RuleType &_) { return _.intersects (glyphs, lookup_context); })
     | hb_any
+    ;
+  }
+
+  void collect_first_input_classes (hb_ot_layout_ruleset_digest_t *digest) const
+  {
+    digest->init ();
+    for (unsigned i = 0; i < rule.len; i++)
+    {
+      const RuleType &r = this+rule.arrayZ[i];
+      if (r.inputCount <= 1)
+      {
+	digest->set_full ();
+	return;
+      }
+      digest->add (r.inputZ.arrayZ[0]);
+    }
+  }
+
+  void depend (hb_depend_context_t *c, unsigned value, ContextDependLookupContext &lookup_context) const
+  {
+    + hb_iter (rule)
+    | hb_map (hb_add (this))
+    | hb_apply ([&] (const RuleType &_) { _.depend (c, value, lookup_context); })
     ;
   }
 
@@ -2259,11 +3388,12 @@ struct RuleSet
 		ContextClosureLookupContext &lookup_context) const
   {
     if (unlikely (c->lookup_limit_exceeded ())) return;
+    if (unlikely (!c->spend_budget (HB_BUDGET_1, rule.len))) return;
 
     return
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_apply ([&] (const Rule &_) { _.closure (c, value, lookup_context); })
+    | hb_apply ([&] (const RuleType &_) { _.closure (c, value, lookup_context); })
     ;
   }
 
@@ -2273,7 +3403,7 @@ struct RuleSet
     if (unlikely (c->lookup_limit_exceeded ())) return;
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_apply ([&] (const Rule &_) { _.closure_lookups (c, lookup_context); })
+    | hb_apply ([&] (const RuleType &_) { _.closure_lookups (c, lookup_context); })
     ;
   }
 
@@ -2283,23 +3413,34 @@ struct RuleSet
     return
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_apply ([&] (const Rule &_) { _.collect_glyphs (c, lookup_context); })
+    | hb_apply ([&] (const RuleType &_) { _.collect_glyphs (c, lookup_context); })
+    ;
+  }
+
+  void collect_second_glyphs (hb_set_digest_t *digest,
+			      hb_set_t *classes = nullptr) const
+  {
+    + hb_iter (rule)
+    | hb_map (hb_add (this))
+    | hb_apply ([=] (const RuleType &_) { _.collect_second_glyphs (digest, classes); })
     ;
   }
 
   bool would_apply (hb_would_apply_context_t *c,
 		    const ContextApplyLookupContext &lookup_context) const
   {
+    if (unlikely (!c->charge_ops (rule.len))) return false;
     return
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_map ([&] (const Rule &_) { return _.would_apply (c, lookup_context); })
+    | hb_map ([&] (const RuleType &_) { return _.would_apply (c, lookup_context); })
     | hb_any
     ;
   }
 
   bool apply (hb_ot_apply_context_t *c,
-	      const ContextApplyLookupContext &lookup_context) const
+	      const ContextApplyLookupContext &lookup_context,
+	      const hb_ot_layout_ruleset_digest_t *digest = nullptr) const
   {
     TRACE_APPLY (this);
 
@@ -2313,7 +3454,7 @@ struct RuleSet
       return_trace (
       + hb_iter (rule)
       | hb_map (hb_add (this))
-      | hb_map ([&] (const Rule &_) { return _.apply (c, lookup_context); })
+      | hb_map ([&] (const RuleType &_) { return _.apply (c, lookup_context); })
       | hb_any
       )
       ;
@@ -2335,7 +3476,7 @@ struct RuleSet
     skippy_iter.set_glyph_data ((HBUINT16 *) nullptr);
     unsigned unsafe_to = (unsigned) -1, unsafe_to1, unsafe_to2 = 0;
     hb_glyph_info_t *first = nullptr, *second = nullptr;
-    bool matched = skippy_iter.next ();
+    bool matched = skippy_iter.next (&unsafe_to1);
     if (likely (matched))
     {
       if (skippy_iter.may_skip (c->buffer->info[skippy_iter.idx]))
@@ -2347,19 +3488,32 @@ struct RuleSet
 
       first = &c->buffer->info[skippy_iter.idx];
       unsafe_to1 = skippy_iter.idx + 1;
+
+      if (digest && lookup_context.get_value &&
+	  !digest->may_have (lookup_context.get_value (*first, lookup_context.match_data)))
+	{
+	  c->buffer->unsafe_to_concat (c->buffer->idx, unsafe_to1);
+	  return_trace (false);
+	}
     }
     else
     {
-      /* Failed to match a next glyph. Only try applying rules that have
-       * no further input. */
-      return_trace (
+      bool unsafe_to_concat = false;
+      bool ret =
       + hb_iter (rule)
       | hb_map (hb_add (this))
-      | hb_filter ([&] (const Rule &_) { return _.inputCount <= 1; })
-      | hb_map ([&] (const Rule &_) { return _.apply (c, lookup_context); })
+      | hb_filter ([&] (const RuleType &_)
+		   {
+		     if (_.inputCount <= 1) return true;
+		     unsafe_to_concat = true;
+		     return false;
+		   })
+      | hb_map ([&] (const RuleType &_) { return _.apply (c, lookup_context); })
       | hb_any
-      )
       ;
+      if (unsafe_to_concat)
+	c->buffer->unsafe_to_concat (c->buffer->idx, unsafe_to1);
+      return_trace (ret);
     }
     matched = skippy_iter.next ();
     if (likely (matched))
@@ -2434,7 +3588,7 @@ struct RuleSet
     auto *out = c->serializer->start_embed (*this);
     if (unlikely (!c->serializer->extend_min (out))) return_trace (false);
 
-    for (const Offset16To<Rule>& _ : rule)
+    for (const auto& _ : rule)
     {
       if (!_) continue;
       auto o_snap = c->serializer->snapshot ();
@@ -2461,12 +3615,18 @@ struct RuleSet
   }
 
   protected:
-  Array16OfOffset16To<Rule>
+  Array16Of<typename Types::template OffsetTo<RuleType>>
 		rule;			/* Array of Rule tables
 					 * ordered by preference */
   public:
   DEFINE_SIZE_ARRAY (2, rule);
 };
+
+template <typename Types>
+struct RuleSet : RuleSetOf<SmallTypes, Rule<Types>> {};
+
+template <typename Types>
+struct ClassRuleSet : RuleSetOf<Types, Rule<SmallTypes>> {};
 
 
 template <typename Types>
@@ -2495,8 +3655,35 @@ struct ContextFormat1_4
   bool may_have_non_1to1 () const
   { return true; }
 
+  void depend (hb_depend_context_t *c) const
+  {
+    hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
+    if (unlikely (!cur_active_glyphs)) return;
+    get_coverage ().intersect_set (*c->glyphs, *cur_active_glyphs);
+
+    ContextDependLookupContext lookup_context = {
+      {intersects_glyph, intersected_glyph},
+      ContextFormat::SimpleContext,
+      nullptr,
+      nullptr,  /* intersects_cache */
+      nullptr   /* intersected_glyphs_cache */
+    };
+
+    + hb_zip (this+coverage, hb_range ((unsigned) ruleSet.len))
+    | hb_filter ([&] (hb_codepoint_t _) {
+      return c->parent_active_glyphs ().has (_);
+    }, hb_first)
+    | hb_map ([&](const hb_pair_t<hb_codepoint_t, unsigned> _) { return hb_pair_t<unsigned, const RuleSet&> (_.first, this+ruleSet[_.second]); })
+    | hb_apply ([&] (const hb_pair_t<unsigned, const RuleSet&>& _) { _.second.depend (c, _.first, lookup_context); })
+    ;
+
+    c->pop_cur_done_glyphs ();
+  }
+
   void closure (hb_closure_context_t *c) const
   {
+    if (unlikely (!c->spend_budget (HB_BUDGET_1, ruleSet.len))) return;
+
     hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
     if (unlikely (!cur_active_glyphs)) return;
     get_coverage ().intersect_set (c->previous_parent_active_glyphs (), *cur_active_glyphs);
@@ -2506,6 +3693,22 @@ struct ContextFormat1_4
       ContextFormat::SimpleContext,
       nullptr
     };
+
+    if (ruleSet.len > c->previous_parent_active_glyphs ().get_population () * 4)
+    {
+      /* Recursion can reallocate the stack; fetch the set afresh each time. */
+      hb_codepoint_t g = HB_SET_VALUE_INVALID;
+      while (c->previous_parent_active_glyphs ().next (&g))
+      {
+	unsigned i = get_coverage ().get_coverage (g);
+	if (i == NOT_COVERED || i >= ruleSet.len)
+	  continue;
+	(this+ruleSet.arrayZ[i]).closure (c, g, lookup_context);
+      }
+
+      c->pop_cur_done_glyphs ();
+      return;
+    }
 
     + hb_zip (this+coverage, hb_range ((unsigned) ruleSet.len))
     | hb_filter ([&] (hb_codepoint_t _) {
@@ -2548,6 +3751,14 @@ struct ContextFormat1_4
     + hb_iter (ruleSet)
     | hb_map (hb_add (this))
     | hb_apply ([&] (const RuleSet &_) { _.collect_glyphs (c, lookup_context); })
+    ;
+  }
+
+  void collect_second_glyphs (hb_set_digest_t *digest) const
+  {
+    + hb_iter (ruleSet)
+    | hb_map (hb_add (this))
+    | hb_apply ([digest] (const RuleSet &_) { _.collect_second_glyphs (digest); })
     ;
   }
 
@@ -2610,21 +3821,21 @@ struct ContextFormat1_4
 
   protected:
   HBUINT16	format;			/* Format identifier--format = 1 */
-  typename Types::template OffsetTo<Coverage>
+  typename Types::template LOffsetTo<Coverage>
 		coverage;		/* Offset to Coverage table--from
 					 * beginning of table */
-  Array16Of<typename Types::template OffsetTo<RuleSet>>
+  typename Types::template ArrayOf<typename Types::template OffsetTo<RuleSet>>
 		ruleSet;		/* Array of RuleSet tables
 					 * ordered by Coverage Index */
   public:
-  DEFINE_SIZE_ARRAY (2 + 2 * Types::size, ruleSet);
+  DEFINE_SIZE_ARRAY (2 + Types::LOffset::static_size + Types::HBUINT::static_size, ruleSet);
 };
 
 
 template <typename Types>
 struct ContextFormat2_5
 {
-  using RuleSet = OT::RuleSet<SmallTypes>;
+  using RuleSet = OT::ClassRuleSet<Types>;
 
   bool intersects (const hb_set_t *glyphs) const
   {
@@ -2633,7 +3844,8 @@ struct ContextFormat2_5
 
     const ClassDef &class_def = this+classDef;
 
-    hb_map_t cache;
+    hb_set_t cache;
+    class_def.intersected_classes (glyphs, &cache);
     struct ContextClosureLookupContext lookup_context = {
       {intersects_class, nullptr},
       ContextFormat::ClassBasedContext,
@@ -2653,8 +3865,7 @@ struct ContextFormat2_5
     | hb_map (hb_add (this))
     | hb_enumerate
     | hb_map ([&] (const hb_pair_t<unsigned, const RuleSet &> p)
-	      { return class_def.intersects_class (glyphs, p.first) &&
-		       coverage_glyph_classes.has (p.first) &&
+	      { return coverage_glyph_classes.has (p.first) &&
 		       p.second.intersects (glyphs, lookup_context); })
     | hb_any
     ;
@@ -2663,9 +3874,52 @@ struct ContextFormat2_5
   bool may_have_non_1to1 () const
   { return true; }
 
+  void depend (hb_depend_context_t *c) const
+  {
+    if (!(this+coverage).intersects (c->glyphs))
+      return;
+
+    hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
+    if (unlikely (!cur_active_glyphs)) return;
+    get_coverage ().intersect_set (*c->glyphs, *cur_active_glyphs);
+
+    const ClassDef &class_def = this+classDef;
+
+    hb_set_t cache;
+    class_def.intersected_classes (c->glyphs, &cache);
+    intersected_class_cache_t intersected_cache;
+    ContextDependLookupContext lookup_context = {
+      {intersects_class, intersected_class_glyphs},
+      ContextFormat::ClassBasedContext,
+      &class_def,
+      &cache,
+      &intersected_cache
+    };
+
+    hb_set_t active_classes;
+    class_def.intersected_classes (&c->parent_active_glyphs (), &active_classes);
+
+    + hb_enumerate (ruleSet)
+    | hb_filter (active_classes, hb_first)
+    | hb_apply ([&] (const hb_pair_t<unsigned, const typename Types::template OffsetTo<RuleSet>&> _)
+                {
+                  const RuleSet& rule_set = this+_.second;
+                  rule_set.depend (c, _.first, lookup_context);
+                })
+    ;
+
+    c->pop_cur_done_glyphs ();
+  }
+
   void closure (hb_closure_context_t *c) const
   {
     if (!(this+coverage).intersects (c->glyphs))
+      return;
+
+    /* Charge the rule-set walk and both ClassDef scans. */
+    const ClassDef &class_def = this+classDef;
+    if (unlikely (!c->spend_budget (HB_BUDGET_1, ruleSet.len) ||
+		  !c->spend_budget (HB_BUDGET_2, 1 + class_def.get_record_count ())))
       return;
 
     hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
@@ -2673,9 +3927,8 @@ struct ContextFormat2_5
     get_coverage ().intersect_set (c->previous_parent_active_glyphs (),
 				   *cur_active_glyphs);
 
-    const ClassDef &class_def = this+classDef;
-
-    hb_map_t cache;
+    hb_set_t cache;
+    class_def.intersected_classes (c->glyphs, &cache);
     intersected_class_cache_t intersected_cache;
     struct ContextClosureLookupContext lookup_context = {
       {intersects_class, intersected_class_glyphs},
@@ -2685,10 +3938,11 @@ struct ContextFormat2_5
       &intersected_cache
     };
 
+    hb_set_t active_classes;
+    class_def.intersected_classes (&c->parent_active_glyphs (), &active_classes);
+
     + hb_enumerate (ruleSet)
-    | hb_filter ([&] (unsigned _)
-    { return class_def.intersects_class (&c->parent_active_glyphs (), _); },
-		 hb_first)
+    | hb_filter (active_classes, hb_first)
     | hb_apply ([&] (const hb_pair_t<unsigned, const typename Types::template OffsetTo<RuleSet>&> _)
                 {
                   const RuleSet& rule_set = this+_.second;
@@ -2706,7 +3960,8 @@ struct ContextFormat2_5
 
     const ClassDef &class_def = this+classDef;
 
-    hb_map_t cache;
+    hb_set_t cache;
+    class_def.intersected_classes (c->glyphs, &cache);
     struct ContextClosureLookupContext lookup_context = {
       {intersects_class, nullptr},
       ContextFormat::ClassBasedContext,
@@ -2717,8 +3972,7 @@ struct ContextFormat2_5
     + hb_iter (ruleSet)
     | hb_map (hb_add (this))
     | hb_enumerate
-    | hb_filter ([&] (const hb_pair_t<unsigned, const RuleSet &> p)
-    { return class_def.intersects_class (c->glyphs, p.first); })
+    | hb_filter (cache, hb_first)
     | hb_map (hb_second)
     | hb_apply ([&] (const RuleSet & _)
     { _.closure_lookups (c, lookup_context); });
@@ -2730,16 +3984,40 @@ struct ContextFormat2_5
   {
     (this+coverage).collect_coverage (c->input);
 
-    const ClassDef &class_def = this+classDef;
+    /* Rules repeat classes, and can be shared.  Collect the class values
+     * first, such that the ClassDef is walked once instead of per value. */
+    hb_set_t input_classes;
+    hb_set_t *input = c->input;
+    c->input = &input_classes;
+
     struct ContextCollectGlyphsLookupContext lookup_context = {
-      {collect_class},
-      &class_def
+      {collect_glyph},
+      nullptr
     };
 
     + hb_iter (ruleSet)
     | hb_map (hb_add (this))
     | hb_apply ([&] (const RuleSet &_) { _.collect_glyphs (c, lookup_context); })
     ;
+
+    c->input = input;
+
+    collect_classes (c->input, input_classes, this+classDef);
+  }
+
+  void collect_second_glyphs (hb_set_digest_t *digest) const
+  {
+    /* Ditto. */
+    hb_set_t classes;
+    + hb_iter (ruleSet)
+    | hb_map (hb_add (this))
+    | hb_apply ([=, &classes] (const RuleSet &_) { _.collect_second_glyphs (digest, &classes); })
+    ;
+
+    if (unlikely (classes.in_error ()))
+      *digest = hb_set_digest_t::full ();
+    else
+      (this+classDef).collect_classes (digest, classes);
   }
 
   bool would_apply (hb_would_apply_context_t *c) const
@@ -2768,13 +4046,20 @@ struct ContextFormat2_5
   struct external_cache_t
   {
     hb_ot_layout_binary_cache_t coverage;
+    hb_ot_layout_ruleset_digest_t rule_sets[HB_VAR_ARRAY];
   };
   void *external_cache_create () const
   {
-    external_cache_t *cache = (external_cache_t *) hb_malloc (sizeof (external_cache_t));
+    unsigned count = ruleSet.len;
+    unsigned size = sizeof (external_cache_t) -
+		    HB_VAR_ARRAY * sizeof (hb_ot_layout_ruleset_digest_t) +
+		    count * sizeof (hb_ot_layout_ruleset_digest_t);
+    external_cache_t *cache = (external_cache_t *) hb_malloc (size);
     if (likely (cache))
     {
       cache->coverage.clear ();
+      for (unsigned i = 0; i < count; i++)
+	(this+ruleSet[i]).collect_first_input_classes (&cache->rule_sets[i]);
     }
     return cache;
   }
@@ -2795,12 +4080,18 @@ struct ContextFormat2_5
 
     struct ContextApplyLookupContext lookup_context = {
       {cached ? match_class_cached : match_class},
-      &class_def
+      &class_def,
+      cached ? get_class_cached_value : get_class_value
     };
 
     index = cached ? get_class_cached (class_def, c->buffer->cur()) : class_def.get_class (c->buffer->cur().codepoint);
     const RuleSet &rule_set = this+ruleSet[index];
-    return_trace (rule_set.apply (c, lookup_context));
+#ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
+    const hb_ot_layout_ruleset_digest_t *digest = cache && index < ruleSet.len ? &cache->rule_sets[index] : nullptr;
+#else
+    const hb_ot_layout_ruleset_digest_t *digest = nullptr;
+#endif
+    return_trace (rule_set.apply (c, lookup_context, digest));
   }
 
   bool subset (hb_subset_context_t *c) const
@@ -2867,21 +4158,22 @@ struct ContextFormat2_5
 
   protected:
   HBUINT16	format;			/* Format identifier--format = 2 */
-  typename Types::template OffsetTo<Coverage>
+  typename Types::template LOffsetTo<Coverage>
 		coverage;		/* Offset to Coverage table--from
 					 * beginning of table */
-  typename Types::template OffsetTo<ClassDef>
+  typename Types::template LOffsetTo<ClassDef>
 		classDef;		/* Offset to glyph ClassDef table--from
 					 * beginning of table */
-  Array16Of<typename Types::template OffsetTo<RuleSet>>
+  typename Types::template ArrayOf<typename Types::template OffsetTo<RuleSet>>
 		ruleSet;		/* Array of RuleSet tables
 					 * ordered by class */
   public:
-  DEFINE_SIZE_ARRAY (4 + 2 * Types::size, ruleSet);
+  DEFINE_SIZE_ARRAY (2 + 2 * Types::LOffset::static_size + Types::HBUINT::static_size, ruleSet);
 };
 
 
-struct ContextFormat3
+template <typename Types>
+struct ContextFormat3_6
 {
   using RuleSet = OT::RuleSet<SmallTypes>;
 
@@ -2896,16 +4188,44 @@ struct ContextFormat3
       this
     };
     return context_intersects (glyphs,
-			       glyphCount, (const HBUINT16 *) (coverageZ.arrayZ + 1),
+			       glyphCount, coverageZ.arrayZ + 1,
 			       lookup_context);
   }
 
   bool may_have_non_1to1 () const
   { return true; }
 
+  void depend (hb_depend_context_t *c) const
+  {
+    if (!(this+coverageZ[0]).intersects (c->glyphs))
+      return;
+
+    hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
+    if (unlikely (!cur_active_glyphs)) return;
+    get_coverage ().intersect_set (*c->glyphs, *cur_active_glyphs);
+
+    const LookupRecord *lookupRecord = &StructAfter<LookupRecord> (coverageZ.as_array (glyphCount));
+    ContextDependLookupContext lookup_context = {
+      {intersects_coverage, intersected_coverage_glyphs},
+      ContextFormat::CoverageBasedContext,
+      this,
+      nullptr,  /* intersects_cache */
+      nullptr   /* intersected_glyphs_cache */
+    };
+    context_depend_lookup (c,
+			   glyphCount, coverageZ.arrayZ + 1,
+			   lookupCount, lookupRecord,
+			   this,
+			   coverageZ[0], lookup_context);
+
+    c->pop_cur_done_glyphs ();
+  }
+
   void closure (hb_closure_context_t *c) const
   {
     if (!(this+coverageZ[0]).intersects (c->glyphs))
+      return;
+    if (unlikely (!c->spend_coverages (this, coverageZ.as_array (glyphCount))))
       return;
 
     hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
@@ -2920,7 +4240,7 @@ struct ContextFormat3
       this
     };
     context_closure_lookup (c,
-			    glyphCount, (const HBUINT16 *) (coverageZ.arrayZ + 1),
+			    glyphCount, coverageZ.arrayZ + 1,
 			    lookupCount, lookupRecord,
 			    0, lookup_context);
 
@@ -2948,9 +4268,17 @@ struct ContextFormat3
     };
 
     context_collect_glyphs_lookup (c,
-				   glyphCount, (const HBUINT16 *) (coverageZ.arrayZ + 1),
+				   glyphCount, coverageZ.arrayZ + 1,
 				   lookupCount, lookupRecord,
 				   lookup_context);
+  }
+
+  void collect_second_glyphs (hb_set_digest_t *digest) const
+  {
+    if (glyphCount <= 1)
+      *digest = hb_set_digest_t::full ();
+    else
+      (this+coverageZ[1]).collect_coverage (digest);
   }
 
   bool would_apply (hb_would_apply_context_t *c) const
@@ -2961,7 +4289,7 @@ struct ContextFormat3
       this
     };
     return context_would_apply_lookup (c,
-				       glyphCount, (const HBUINT16 *) (coverageZ.arrayZ + 1),
+				       glyphCount, coverageZ.arrayZ + 1,
 				       lookupCount, lookupRecord,
 				       lookup_context);
   }
@@ -2979,7 +4307,11 @@ struct ContextFormat3
       {match_coverage},
       this
     };
-    return_trace (context_apply_lookup (c, glyphCount, (const HBUINT16 *) (coverageZ.arrayZ + 1), lookupCount, lookupRecord, lookup_context));
+    return_trace (context_apply_lookup (c,
+					glyphCount,
+					coverageZ.arrayZ + 1,
+					lookupCount, lookupRecord,
+					lookup_context));
   }
 
   bool subset (hb_subset_context_t *c) const
@@ -2993,10 +4325,10 @@ struct ContextFormat3
 
     auto coverages = coverageZ.as_array (glyphCount);
 
-    for (const Offset16To<Coverage>& offset : coverages)
+    for (const auto& offset : coverages)
     {
       /* TODO(subset) This looks like should not be necessary to write this way. */
-      auto *o = c->serializer->allocate_size<Offset16To<Coverage>> (Offset16To<Coverage>::static_size);
+      auto *o = c->serializer->allocate_size<typename Types::template OffsetTo<Coverage>> (Types::Offset::static_size);
       if (unlikely (!o)) return_trace (false);
       if (!o->serialize_subset (c, offset, this)) return_trace (false);
     }
@@ -3028,7 +4360,7 @@ struct ContextFormat3
   HBUINT16	glyphCount;		/* Number of glyphs in the input glyph
 					 * sequence */
   HBUINT16	lookupCount;		/* Number of LookupRecords */
-  UnsizedArrayOf<Offset16To<Coverage>>
+  UnsizedArrayOf<typename Types::template OffsetTo<Coverage>>
 		coverageZ;		/* Array of offsets to Coverage
 					 * table in glyph sequence order */
 /*UnsizedArrayOf<LookupRecord>
@@ -3052,6 +4384,7 @@ struct Context
 #ifndef HB_NO_BEYOND_64K
     case 4: hb_barrier (); return_trace (c->dispatch (u.format4, std::forward<Ts> (ds)...));
     case 5: hb_barrier (); return_trace (c->dispatch (u.format5, std::forward<Ts> (ds)...));
+    case 6: hb_barrier (); return_trace (c->dispatch (u.format6, std::forward<Ts> (ds)...));
 #endif
     default:return_trace (c->default_return_value ());
     }
@@ -3062,10 +4395,11 @@ struct Context
   struct { HBUINT16 v; }	format;		/* Format identifier */
   ContextFormat1_4<SmallTypes>	format1;
   ContextFormat2_5<SmallTypes>	format2;
-  ContextFormat3		format3;
+  ContextFormat3_6<SmallTypes>	format3;
 #ifndef HB_NO_BEYOND_64K
   ContextFormat1_4<MediumTypes>	format4;
   ContextFormat2_5<MediumTypes>	format5;
+  ContextFormat3_6<MediumTypes>	format6;
 #endif
   } u;
 };
@@ -3082,6 +4416,8 @@ struct ChainContextClosureLookupContext
   void *intersected_glyphs_cache;
 };
 
+typedef ChainContextClosureLookupContext ChainContextDependLookupContext;
+
 struct ChainContextCollectGlyphsLookupContext
 {
   ContextCollectGlyphsFuncs funcs;
@@ -3092,48 +4428,51 @@ struct ChainContextApplyLookupContext
 {
   ChainContextApplyFuncs funcs;
   const void *match_data[3];
+  get_value_func_t get_input_value;
 };
 
-template <typename HBUINT>
 static inline bool chain_context_intersects (const hb_set_t *glyphs,
 					     unsigned int backtrackCount,
-					     const HBUINT backtrack[],
+					     glyph_data_t backtrack,
 					     unsigned int inputCount, /* Including the first glyph (not matched) */
-					     const HBUINT input[], /* Array of input values--start with second glyph */
+					     glyph_data_t input, /* Array of input values--start with second glyph */
 					     unsigned int lookaheadCount,
-					     const HBUINT lookahead[],
+					     glyph_data_t lookahead,
 					     ChainContextClosureLookupContext &lookup_context)
 {
-  return array_is_subset_of (glyphs,
+  bool bt_ok = array_is_subset_of (glyphs,
 			     backtrackCount, backtrack,
 			     lookup_context.funcs.intersects,
 			     lookup_context.intersects_data[0],
-			     lookup_context.intersects_cache[0])
-      && array_is_subset_of (glyphs,
+			     lookup_context.intersects_cache[0]);
+  bool in_ok = array_is_subset_of (glyphs,
 			     inputCount ? inputCount - 1 : 0, input,
 			     lookup_context.funcs.intersects,
 			     lookup_context.intersects_data[1],
-			     lookup_context.intersects_cache[1])
-      && array_is_subset_of (glyphs,
+			     lookup_context.intersects_cache[1]);
+  bool la_ok = array_is_subset_of (glyphs,
 			     lookaheadCount, lookahead,
 			     lookup_context.funcs.intersects,
 			     lookup_context.intersects_data[2],
 			     lookup_context.intersects_cache[2]);
+
+  return bt_ok && in_ok && la_ok;
 }
 
-template <typename HBUINT>
 static inline void chain_context_closure_lookup (hb_closure_context_t *c,
 						 unsigned int backtrackCount,
-						 const HBUINT backtrack[],
+						 glyph_data_t backtrack,
 						 unsigned int inputCount, /* Including the first glyph (not matched) */
-						 const HBUINT input[], /* Array of input values--start with second glyph */
+						 glyph_data_t input, /* Array of input values--start with second glyph */
 						 unsigned int lookaheadCount,
-						 const HBUINT lookahead[],
+						 glyph_data_t lookahead,
 						 unsigned int lookupCount,
 						 const LookupRecord lookupRecord[],
 						 unsigned value,
 						 ChainContextClosureLookupContext &lookup_context)
 {
+  if (unlikely (!c->spend_budget (HB_BUDGET_1, backtrackCount + inputCount + lookaheadCount + lookupCount))) return;
+
   if (chain_context_intersects (c->glyphs,
 				backtrackCount, backtrack,
 				inputCount, input,
@@ -3149,14 +4488,185 @@ static inline void chain_context_closure_lookup (hb_closure_context_t *c,
 		     lookup_context.intersected_glyphs_cache);
 }
 
-template <typename HBUINT>
+static inline void chain_context_depend_lookup (hb_depend_context_t *c,
+						unsigned int backtrackCount,
+						glyph_data_t backtrack,
+						unsigned int inputCount, /* Including the first glyph (not matched) */
+						glyph_data_t input, /* Array of input values--start with second glyph */
+						unsigned int lookaheadCount,
+						glyph_data_t lookahead,
+						unsigned int lookupCount,
+						const LookupRecord lookupRecord[],
+						const void *rule,
+						unsigned value,
+						ChainContextDependLookupContext &lookup_context)
+{
+  if (!chain_context_intersects (c->glyphs,
+				 backtrackCount, backtrack,
+				 inputCount, input,
+				 lookaheadCount, lookahead,
+				 lookup_context))
+    return;
+
+  hb_depend_context_t::depend_scratch_t *scratch = c->acquire_depend_scratch ();
+  if (unlikely (!scratch))
+    return;
+  HB_SCOPE_GUARD (c->release_depend_scratch (scratch));
+
+  bool context_sets_cached = context_depend_sets_are_cached (
+    c, inputCount, lookupCount, lookupRecord, rule, value,
+    lookup_context.context_format, lookup_context.intersects_data[1],
+    &scratch->cached_context_sets);
+  if (unlikely (!c->depend_data->successful))
+    return;
+  if (context_sets_cached)
+  {
+    context_depend_recurse_lookups (c,
+				    inputCount, input,
+				    lookupCount, lookupRecord,
+				    rule,
+				    value,
+				    lookup_context.context_format,
+				    lookup_context.intersects_data[1],
+				    lookup_context.funcs.intersected_glyphs,
+				    lookup_context.intersected_glyphs_cache,
+				    scratch->preliminary_context,
+				    nullptr,
+				    &scratch->cached_context_sets,
+				    scratch);
+    return;
+  }
+
+  /* Cache misses and rules without valid records still perform the original
+   * dependency-set interning in its observable order. */
+  hb_set_t &position_scratch = scratch->position_scratch;
+  hb_vector_t<const hb_set_t *> &backtrack_sets = scratch->backtrack_sets;
+  hb_vector_t<const hb_set_t *> &lookahead_sets = scratch->lookahead_sets;
+
+  /* Extract backtrack glyphs */
+  for (unsigned i = 0; i < backtrackCount; i++)
+  {
+    const hb_set_t *pos_glyphs = depend_position_glyphs (
+      c, lookup_context.context_format, lookup_context.intersects_data[0],
+      backtrack[i], false, &position_scratch);
+    if (unlikely (!pos_glyphs))
+      return;
+    if (!pos_glyphs->is_empty ())
+    {
+      if (unlikely (!backtrack_sets.push_or_fail (pos_glyphs)))
+      {
+        c->depend_data->fail ();
+        return;
+      }
+    }
+  }
+
+  /* Extract lookahead glyphs */
+  for (unsigned i = 0; i < lookaheadCount; i++)
+  {
+    const hb_set_t *pos_glyphs = depend_position_glyphs (
+      c, lookup_context.context_format, lookup_context.intersects_data[2],
+      lookahead[i], false, &position_scratch);
+    if (unlikely (!pos_glyphs))
+      return;
+    if (!pos_glyphs->is_empty ())
+    {
+      if (unlikely (!lookahead_sets.push_or_fail (pos_glyphs)))
+      {
+        c->depend_data->fail ();
+        return;
+      }
+    }
+  }
+
+  /* Build preliminary_context with backtrack + lookahead encoded */
+  hb_set_t &preliminary_context = scratch->preliminary_context;
+  for (const hb_set_t *back_set : backtrack_sets)
+  {
+    if (back_set->get_population () == 1) {
+      preliminary_context.add (back_set->get_min ());  // Direct glyph
+    } else if (back_set->get_population () > 1) {
+      hb_codepoint_t set_idx = lookup_context.context_format == ContextFormat::SimpleContext
+        ? c->depend_data->find_or_create_context_set (*back_set)
+        : c->find_or_create_cached_context_set (back_set);
+      if (unlikely (set_idx == HB_CODEPOINT_INVALID))
+        return;
+      preliminary_context.add (HB_DEPEND_CONTEXT_SET_FLAG | set_idx);  // Encoded set reference
+    }
+  }
+  for (const hb_set_t *look_set : lookahead_sets)
+  {
+    if (look_set->get_population () == 1) {
+      preliminary_context.add (look_set->get_min ());  // Direct glyph
+    } else if (look_set->get_population () > 1) {
+      hb_codepoint_t set_idx = lookup_context.context_format == ContextFormat::SimpleContext
+        ? c->depend_data->find_or_create_context_set (*look_set)
+        : c->find_or_create_cached_context_set (look_set);
+      if (unlikely (set_idx == HB_CODEPOINT_INVALID))
+        return;
+      preliminary_context.add (HB_DEPEND_CONTEXT_SET_FLAG | set_idx);  // Encoded set reference
+    }
+  }
+  if (unlikely (preliminary_context.in_error ()))
+  {
+    c->depend_data->fail ();
+    return;
+  }
+
+  /* Build glyph sets for ALL input positions */
+  hb_vector_t<const hb_set_t *> &input_position_glyphs = scratch->input_position_glyphs;
+
+  if (!context_sets_cached)
+  {
+    /* Position 0 (first input coverage/class/glyph) — must be in both the
+     * class AND the coverage, so intersect with parent_active_glyphs. */
+    const hb_set_t *pos0_glyphs = depend_position_glyphs (
+      c, lookup_context.context_format, lookup_context.intersects_data[1], value,
+      true, &position_scratch, &scratch->compact_workspace);
+    if (unlikely (!pos0_glyphs ||
+		  !input_position_glyphs.push_or_fail (pos0_glyphs)))
+    {
+      c->depend_data->fail ();
+      return;
+    }
+
+    /* Positions 1+ (Input array) */
+    for (unsigned i = 0; i + 1 < inputCount; i++)
+    {
+      const hb_set_t *pos_glyphs = depend_position_glyphs (
+	c, lookup_context.context_format, lookup_context.intersects_data[1],
+	input[i], false, &position_scratch);
+      if (unlikely (!pos_glyphs ||
+		    !input_position_glyphs.push_or_fail (pos_glyphs)))
+      {
+	c->depend_data->fail ();
+	return;
+      }
+    }
+  }
+
+  context_depend_recurse_lookups (c,
+				  inputCount, input,
+				  lookupCount, lookupRecord,
+				  rule,
+				  value,
+				  lookup_context.context_format,
+				  lookup_context.intersects_data[1],
+				  lookup_context.funcs.intersected_glyphs,
+				  lookup_context.intersected_glyphs_cache,
+				  preliminary_context,
+				  context_sets_cached ? nullptr : &input_position_glyphs,
+				  context_sets_cached ? &scratch->cached_context_sets : nullptr,
+				  scratch);
+}
+
 static inline void chain_context_collect_glyphs_lookup (hb_collect_glyphs_context_t *c,
 							unsigned int backtrackCount,
-							const HBUINT backtrack[],
+							glyph_data_t backtrack,
 							unsigned int inputCount, /* Including the first glyph (not matched) */
-							const HBUINT input[], /* Array of input values--start with second glyph */
+							glyph_data_t input, /* Array of input values--start with second glyph */
 							unsigned int lookaheadCount,
-							const HBUINT lookahead[],
+							glyph_data_t lookahead,
 							unsigned int lookupCount,
 							const LookupRecord lookupRecord[],
 							ChainContextCollectGlyphsLookupContext &lookup_context)
@@ -3174,14 +4684,13 @@ static inline void chain_context_collect_glyphs_lookup (hb_collect_glyphs_contex
 		   lookupCount, lookupRecord);
 }
 
-template <typename HBUINT>
 static inline bool chain_context_would_apply_lookup (hb_would_apply_context_t *c,
 						     unsigned int backtrackCount,
-						     const HBUINT backtrack[] HB_UNUSED,
+						     glyph_data_t backtrack HB_UNUSED,
 						     unsigned int inputCount, /* Including the first glyph (not matched) */
-						     const HBUINT input[], /* Array of input values--start with second glyph */
+						     glyph_data_t input, /* Array of input values--start with second glyph */
 						     unsigned int lookaheadCount,
-						     const HBUINT lookahead[] HB_UNUSED,
+						     glyph_data_t lookahead HB_UNUSED,
 						     unsigned int lookupCount HB_UNUSED,
 						     const LookupRecord lookupRecord[] HB_UNUSED,
 						     const ChainContextApplyLookupContext &lookup_context)
@@ -3192,19 +4701,19 @@ static inline bool chain_context_would_apply_lookup (hb_would_apply_context_t *c
 			    lookup_context.funcs.match[1], lookup_context.match_data[1]);
 }
 
-template <typename HBUINT>
 static inline bool chain_context_apply_lookup (hb_ot_apply_context_t *c,
 					       unsigned int backtrackCount,
-					       const HBUINT backtrack[],
+					       glyph_data_t backtrack,
 					       unsigned int inputCount, /* Including the first glyph (not matched) */
-					       const HBUINT input[], /* Array of input values--start with second glyph */
+					       glyph_data_t input, /* Array of input values--start with second glyph */
 					       unsigned int lookaheadCount,
-					       const HBUINT lookahead[],
+					       glyph_data_t lookahead,
 					       unsigned int lookupCount,
 					       const LookupRecord lookupRecord[],
 					       const ChainContextApplyLookupContext &lookup_context)
 {
   if (unlikely (inputCount > HB_MAX_CONTEXT_LENGTH)) return false;
+  if (unlikely (!c->buffer->successful)) return false;
 
   unsigned start_index = c->buffer->out_len;
   unsigned end_index = c->buffer->idx;
@@ -3244,8 +4753,8 @@ static inline bool chain_context_apply_lookup (hb_ot_apply_context_t *c,
 template <typename Types>
 struct ChainRule
 {
-  template <typename T>
-  friend struct ChainRuleSet;
+  template <typename SetTypes, typename ChainRuleType>
+  friend struct ChainRuleSetOf;
 
   bool intersects (const hb_set_t *glyphs, ChainContextClosureLookupContext &lookup_context) const
   {
@@ -3256,6 +4765,21 @@ struct ChainRule
 				     input.lenP1, input.arrayZ,
 				     lookahead.len, lookahead.arrayZ,
 				     lookup_context);
+  }
+
+  void depend (hb_depend_context_t *c, unsigned value, ChainContextDependLookupContext &lookup_context) const
+  {
+    const auto &input = StructAfter<decltype (inputX)> (backtrack);
+    const auto &lookahead = StructAfter<decltype (lookaheadX)> (input);
+    const auto &lookup = StructAfter<decltype (lookupX)> (lookahead);
+    chain_context_depend_lookup (c,
+				 backtrack.len, backtrack.arrayZ,
+				 input.lenP1, input.arrayZ,
+				 lookahead.len, lookahead.arrayZ,
+				 lookup.len, lookup.arrayZ,
+				 this,
+				 value,
+				 lookup_context);
   }
 
   void closure (hb_closure_context_t *c, unsigned value,
@@ -3301,6 +4825,39 @@ struct ChainRule
 					 lookup_context);
   }
 
+  void collect_second_glyphs (hb_set_digest_t *digest,
+			      hb_set_t *input_classes = nullptr,
+			      hb_set_t *lookahead_classes = nullptr) const
+  {
+    const auto &input = StructAfter<decltype (inputX)> (backtrack);
+    const auto &lookahead = StructAfter<decltype (lookaheadX)> (input);
+
+    unsigned second;
+    hb_set_t *classes;
+    if (input.lenP1 > 1)
+    {
+      second = input.arrayZ[0];
+      classes = input_classes;
+    }
+    else if (lookahead.len)
+    {
+      second = lookahead.arrayZ[0];
+      classes = lookahead_classes;
+    }
+    else
+    {
+      *digest = hb_set_digest_t::full ();
+      return;
+    }
+
+    if (!classes)
+      digest->add (second);
+    else if (!second)
+      *digest = hb_set_digest_t::full ();
+    else
+      classes->add (second);
+  }
+
   bool would_apply (hb_would_apply_context_t *c,
 		    const ChainContextApplyLookupContext &lookup_context) const
   {
@@ -3336,7 +4893,11 @@ struct ChainRule
   {
     c->copy (len);
     for (const auto g : it)
-      c->copy ((HBUINT16) g);
+    {
+      typename Types::HBUINT d;
+      d = g;
+      c->copy (d);
+    }
   }
 
   bool serialize (hb_serialize_context_t *c,
@@ -3417,6 +4978,10 @@ struct ChainRule
     if (unlikely (!lookahead.len.sanitize (c))) return_trace (false);
     hb_barrier ();
     const auto &lookup = StructAfter<decltype (lookupX)> (lookahead);
+    /* The length checks above don't charge max_ops for the arrays they
+     * skipped over; charge them here so that many offsets pointing at
+     * the same large rule cannot escape the sanitizer's work bound. */
+    if (unlikely (!c->check_ops ((const char *) &lookup - (const char *) this))) return_trace (false);
     return_trace (likely (lookup.sanitize (c)));
   }
 
@@ -3438,28 +5003,50 @@ struct ChainRule
   DEFINE_SIZE_MIN (8);
 };
 
-template <typename Types>
-struct ChainRuleSet
+template <typename Types, typename ChainRuleType>
+struct ChainRuleSetOf
 {
-  using ChainRule = OT::ChainRule<Types>;
-
   bool intersects (const hb_set_t *glyphs, ChainContextClosureLookupContext &lookup_context) const
   {
     return
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_map ([&] (const ChainRule &_) { return _.intersects (glyphs, lookup_context); })
+    | hb_map ([&] (const ChainRuleType &_) { return _.intersects (glyphs, lookup_context); })
     | hb_any
+    ;
+  }
+
+  void collect_first_input_classes (hb_ot_layout_ruleset_digest_t *digest) const
+  {
+    digest->init ();
+    for (unsigned i = 0; i < rule.len; i++)
+    {
+      const ChainRuleType &r = this+rule.arrayZ[i];
+      const auto &input = StructAfter<decltype (r.inputX)> (r.backtrack);
+      if (input.lenP1 <= 1)
+      {
+	digest->set_full ();
+	return;
+      }
+      digest->add (input.arrayZ[0]);
+    }
+  }
+  void depend (hb_depend_context_t *c, unsigned value, ChainContextDependLookupContext &lookup_context) const
+  {
+    + hb_iter (rule)
+    | hb_map (hb_add (this))
+    | hb_apply ([&] (const ChainRuleType &_) { _.depend (c, value, lookup_context); })
     ;
   }
   void closure (hb_closure_context_t *c, unsigned value, ChainContextClosureLookupContext &lookup_context) const
   {
     if (unlikely (c->lookup_limit_exceeded ())) return;
+    if (unlikely (!c->spend_budget (HB_BUDGET_1, rule.len))) return;
 
     return
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_apply ([&] (const ChainRule &_) { _.closure (c, value, lookup_context); })
+    | hb_apply ([&] (const ChainRuleType &_) { _.closure (c, value, lookup_context); })
     ;
   }
 
@@ -3470,7 +5057,7 @@ struct ChainRuleSet
 
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_apply ([&] (const ChainRule &_) { _.closure_lookups (c, lookup_context); })
+    | hb_apply ([&] (const ChainRuleType &_) { _.closure_lookups (c, lookup_context); })
     ;
   }
 
@@ -3479,23 +5066,36 @@ struct ChainRuleSet
     return
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_apply ([&] (const ChainRule &_) { _.collect_glyphs (c, lookup_context); })
+    | hb_apply ([&] (const ChainRuleType &_) { _.collect_glyphs (c, lookup_context); })
+    ;
+  }
+
+  void collect_second_glyphs (hb_set_digest_t *digest,
+			      hb_set_t *input_classes = nullptr,
+			      hb_set_t *lookahead_classes = nullptr) const
+  {
+    + hb_iter (rule)
+    | hb_map (hb_add (this))
+    | hb_apply ([=] (const ChainRuleType &_)
+		{ _.collect_second_glyphs (digest, input_classes, lookahead_classes); })
     ;
   }
 
   bool would_apply (hb_would_apply_context_t *c,
 		    const ChainContextApplyLookupContext &lookup_context) const
   {
+    if (unlikely (!c->charge_ops (rule.len))) return false;
     return
     + hb_iter (rule)
     | hb_map (hb_add (this))
-    | hb_map ([&] (const ChainRule &_) { return _.would_apply (c, lookup_context); })
+    | hb_map ([&] (const ChainRuleType &_) { return _.would_apply (c, lookup_context); })
     | hb_any
     ;
   }
 
   bool apply (hb_ot_apply_context_t *c,
-	      const ChainContextApplyLookupContext &lookup_context) const
+	      const ChainContextApplyLookupContext &lookup_context,
+	      const hb_ot_layout_ruleset_digest_t *digest = nullptr) const
   {
     TRACE_APPLY (this);
 
@@ -3509,7 +5109,7 @@ struct ChainRuleSet
       return_trace (
       + hb_iter (rule)
       | hb_map (hb_add (this))
-      | hb_map ([&] (const ChainRule &_) { return _.apply (c, lookup_context); })
+      | hb_map ([&] (const ChainRuleType &_) { return _.apply (c, lookup_context); })
       | hb_any
       )
       ;
@@ -3531,7 +5131,7 @@ struct ChainRuleSet
     skippy_iter.set_glyph_data ((HBUINT16 *) nullptr);
     unsigned unsafe_to = (unsigned) -1, unsafe_to1, unsafe_to2 = 0;
     hb_glyph_info_t *first = nullptr, *second = nullptr;
-    bool matched = skippy_iter.next ();
+    bool matched = skippy_iter.next (&unsafe_to1);
     if (likely (matched))
     {
       if (skippy_iter.may_skip (c->buffer->info[skippy_iter.idx]))
@@ -3543,24 +5143,34 @@ struct ChainRuleSet
 
       first = &c->buffer->info[skippy_iter.idx];
       unsafe_to1 = skippy_iter.idx + 1;
+
+      if (digest && lookup_context.get_input_value &&
+	  !digest->may_have (lookup_context.get_input_value (*first, lookup_context.match_data[1])))
+	{
+	  c->buffer->unsafe_to_concat (c->buffer->idx, unsafe_to1);
+	  return_trace (false);
+	}
     }
     else
     {
-      /* Failed to match a next glyph. Only try applying rules that have
-       * no further input and lookahead. */
-      return_trace (
+      bool unsafe_to_concat = false;
+      bool ret =
       + hb_iter (rule)
       | hb_map (hb_add (this))
-      | hb_filter ([&] (const ChainRule &_)
+      | hb_filter ([&] (const ChainRuleType &_)
 		   {
 		     const auto &input = StructAfter<decltype (_.inputX)> (_.backtrack);
 		     const auto &lookahead = StructAfter<decltype (_.lookaheadX)> (input);
-		     return input.lenP1 <= 1 && lookahead.len == 0;
+		     if (input.lenP1 <= 1 && lookahead.len == 0) return true;
+		     unsafe_to_concat = true;
+		     return false;
 		   })
-      | hb_map ([&] (const ChainRule &_) { return _.apply (c, lookup_context); })
+      | hb_map ([&] (const ChainRuleType &_) { return _.apply (c, lookup_context); })
       | hb_any
-      )
       ;
+      if (unsafe_to_concat)
+	c->buffer->unsafe_to_concat (c->buffer->idx, unsafe_to1);
+      return_trace (ret);
     }
     matched = skippy_iter.next ();
     if (likely (matched))
@@ -3650,7 +5260,7 @@ struct ChainRuleSet
     auto *out = c->serializer->start_embed (*this);
     if (unlikely (!c->serializer->extend_min (out))) return_trace (false);
 
-    for (const Offset16To<ChainRule>& _ : rule)
+    for (const auto& _ : rule)
     {
       if (!_) continue;
       auto o_snap = c->serializer->snapshot ();
@@ -3681,12 +5291,21 @@ struct ChainRuleSet
   }
 
   protected:
-  Array16OfOffset16To<ChainRule>
+  Array16Of<typename Types::template OffsetTo<ChainRuleType>>
 		rule;			/* Array of ChainRule tables
 					 * ordered by preference */
   public:
   DEFINE_SIZE_ARRAY (2, rule);
 };
+
+template <typename Types>
+struct ChainRuleSet : ChainRuleSetOf<Types, ChainRule<Types>> {};
+
+static_assert (sizeof (ChainRuleSet<MediumTypes>) ==
+	       HBUINT16::static_size + Offset24::static_size, "");
+
+template <typename Types>
+struct ChainClassRuleSet : ChainRuleSetOf<Types, ChainRule<SmallTypes>> {};
 
 template <typename Types>
 struct ChainContextFormat1_4
@@ -3714,8 +5333,35 @@ struct ChainContextFormat1_4
   bool may_have_non_1to1 () const
   { return true; }
 
+  void depend (hb_depend_context_t *c) const
+  {
+    hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
+    if (unlikely (!cur_active_glyphs)) return;
+    get_coverage ().intersect_set (*c->glyphs, *cur_active_glyphs);
+
+    ChainContextDependLookupContext lookup_context = {
+      {intersects_glyph, intersected_glyph},
+      ContextFormat::SimpleContext,
+      {nullptr, nullptr, nullptr},
+      {nullptr, nullptr, nullptr},  /* intersects_cache */
+      nullptr                        /* intersected_glyphs_cache */
+    };
+
+    + hb_zip (this+coverage, hb_range ((unsigned) ruleSet.len))
+    | hb_filter ([&] (hb_codepoint_t _) {
+      return c->parent_active_glyphs ().has (_);
+    }, hb_first)
+    | hb_map ([&](const hb_pair_t<hb_codepoint_t, unsigned> _) { return hb_pair_t<unsigned, const ChainRuleSet&> (_.first, this+ruleSet[_.second]); })
+    | hb_apply ([&] (const hb_pair_t<unsigned, const ChainRuleSet&>& _) { _.second.depend (c, _.first, lookup_context); })
+    ;
+
+    c->pop_cur_done_glyphs ();
+  }
+
   void closure (hb_closure_context_t *c) const
   {
+    if (unlikely (!c->spend_budget (HB_BUDGET_1, ruleSet.len))) return;
+
     hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
     if (unlikely (!cur_active_glyphs)) return;
     get_coverage ().intersect_set (c->previous_parent_active_glyphs (),
@@ -3726,6 +5372,22 @@ struct ChainContextFormat1_4
       ContextFormat::SimpleContext,
       {nullptr, nullptr, nullptr}
     };
+
+    if (ruleSet.len > c->previous_parent_active_glyphs ().get_population () * 4)
+    {
+      /* Recursion can reallocate the stack; fetch the set afresh each time. */
+      hb_codepoint_t g = HB_SET_VALUE_INVALID;
+      while (c->previous_parent_active_glyphs ().next (&g))
+      {
+	unsigned i = get_coverage ().get_coverage (g);
+	if (i == NOT_COVERED || i >= ruleSet.len)
+	  continue;
+	(this+ruleSet.arrayZ[i]).closure (c, g, lookup_context);
+      }
+
+      c->pop_cur_done_glyphs ();
+      return;
+    }
 
     + hb_zip (this+coverage, hb_range ((unsigned) ruleSet.len))
     | hb_filter ([&] (hb_codepoint_t _) {
@@ -3768,6 +5430,14 @@ struct ChainContextFormat1_4
     + hb_iter (ruleSet)
     | hb_map (hb_add (this))
     | hb_apply ([&] (const ChainRuleSet &_) { _.collect_glyphs (c, lookup_context); })
+    ;
+  }
+
+  void collect_second_glyphs (hb_set_digest_t *digest) const
+  {
+    + hb_iter (ruleSet)
+    | hb_map (hb_add (this))
+    | hb_apply ([digest] (const ChainRuleSet &_) { _.collect_second_glyphs (digest); })
     ;
   }
 
@@ -3829,20 +5499,20 @@ struct ChainContextFormat1_4
 
   protected:
   HBUINT16	format;			/* Format identifier--format = 1 */
-  typename Types::template OffsetTo<Coverage>
+  typename Types::template LOffsetTo<Coverage>
 		coverage;		/* Offset to Coverage table--from
 					 * beginning of table */
-  Array16Of<typename Types::template OffsetTo<ChainRuleSet>>
+  typename Types::template ArrayOf<typename Types::template OffsetTo<ChainRuleSet>>
 		ruleSet;		/* Array of ChainRuleSet tables
 					 * ordered by Coverage Index */
   public:
-  DEFINE_SIZE_ARRAY (2 + 2 * Types::size, ruleSet);
+  DEFINE_SIZE_ARRAY (2 + Types::LOffset::static_size + Types::HBUINT::static_size, ruleSet);
 };
 
 template <typename Types>
 struct ChainContextFormat2_5
 {
-  using ChainRuleSet = OT::ChainRuleSet<SmallTypes>;
+  using ChainRuleSet = OT::ChainClassRuleSet<Types>;
 
   bool intersects (const hb_set_t *glyphs) const
   {
@@ -3853,7 +5523,10 @@ struct ChainContextFormat2_5
     const ClassDef &input_class_def = this+inputClassDef;
     const ClassDef &lookahead_class_def = this+lookaheadClassDef;
 
-    hb_map_t caches[3] = {};
+    hb_set_t caches[3] = {};
+    backtrack_class_def.intersected_classes (glyphs, &caches[0]);
+    input_class_def.intersected_classes (glyphs, &caches[1]);
+    lookahead_class_def.intersected_classes (glyphs, &caches[2]);
     struct ChainContextClosureLookupContext lookup_context = {
       {intersects_class, nullptr},
       ContextFormat::ClassBasedContext,
@@ -3874,8 +5547,7 @@ struct ChainContextFormat2_5
     | hb_map (hb_add (this))
     | hb_enumerate
     | hb_map ([&] (const hb_pair_t<unsigned, const ChainRuleSet &> p)
-	      { return input_class_def.intersects_class (glyphs, p.first) &&
-		       coverage_glyph_classes.has (p.first) &&
+	      { return coverage_glyph_classes.has (p.first) &&
 		       p.second.intersects (glyphs, lookup_context); })
     | hb_any
     ;
@@ -3884,9 +5556,62 @@ struct ChainContextFormat2_5
   bool may_have_non_1to1 () const
   { return true; }
 
+  void depend (hb_depend_context_t *c) const
+  {
+    if (!(this+coverage).intersects (c->glyphs))
+      return;
+
+    hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
+    if (unlikely (!cur_active_glyphs)) return;
+    get_coverage ().intersect_set (*c->glyphs, *cur_active_glyphs);
+
+    const ClassDef &backtrack_class_def = this+backtrackClassDef;
+    const ClassDef &input_class_def = this+inputClassDef;
+    const ClassDef &lookahead_class_def = this+lookaheadClassDef;
+
+    hb_set_t caches[3] = {};
+    backtrack_class_def.intersected_classes (c->glyphs, &caches[0]);
+    input_class_def.intersected_classes (c->glyphs, &caches[1]);
+    lookahead_class_def.intersected_classes (c->glyphs, &caches[2]);
+    intersected_class_cache_t intersected_cache;
+    ChainContextDependLookupContext lookup_context = {
+      {intersects_class, intersected_class_glyphs},
+      ContextFormat::ClassBasedContext,
+      {&backtrack_class_def,
+       &input_class_def,
+       &lookahead_class_def},
+      {&caches[0], &caches[1], &caches[2]},
+      &intersected_cache
+    };
+
+    hb_set_t active_classes;
+    input_class_def.intersected_classes (&c->parent_active_glyphs (), &active_classes);
+
+    + hb_enumerate (ruleSet)
+    | hb_filter (active_classes, hb_first)
+    | hb_apply ([&] (const hb_pair_t<unsigned, const typename Types::template OffsetTo<ChainRuleSet>&> _)
+                {
+                  const ChainRuleSet& chainrule_set = this+_.second;
+                  chainrule_set.depend (c, _.first, lookup_context);
+                })
+    ;
+
+    c->pop_cur_done_glyphs ();
+  }
+
   void closure (hb_closure_context_t *c) const
   {
     if (!(this+coverage).intersects (c->glyphs))
+      return;
+
+    /* Charge the rule-set walk and the ClassDef scans for both glyph sets. */
+    const ClassDef &backtrack_class_def = this+backtrackClassDef;
+    const ClassDef &input_class_def = this+inputClassDef;
+    const ClassDef &lookahead_class_def = this+lookaheadClassDef;
+    if (unlikely (!c->spend_budget (HB_BUDGET_1, ruleSet.len) ||
+		  !c->spend_budget (HB_BUDGET_1, 1 + backtrack_class_def.get_record_count ()) ||
+		  !c->spend_budget (HB_BUDGET_2, 1 + input_class_def.get_record_count ()) ||
+		  !c->spend_budget (HB_BUDGET_1, 1 + lookahead_class_def.get_record_count ())))
       return;
 
     hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
@@ -3894,11 +5619,10 @@ struct ChainContextFormat2_5
     get_coverage ().intersect_set (c->previous_parent_active_glyphs (),
 				   *cur_active_glyphs);
 
-    const ClassDef &backtrack_class_def = this+backtrackClassDef;
-    const ClassDef &input_class_def = this+inputClassDef;
-    const ClassDef &lookahead_class_def = this+lookaheadClassDef;
-
-    hb_map_t caches[3] = {};
+    hb_set_t caches[3] = {};
+    backtrack_class_def.intersected_classes (c->glyphs, &caches[0]);
+    input_class_def.intersected_classes (c->glyphs, &caches[1]);
+    lookahead_class_def.intersected_classes (c->glyphs, &caches[2]);
     intersected_class_cache_t intersected_cache;
     struct ChainContextClosureLookupContext lookup_context = {
       {intersects_class, intersected_class_glyphs},
@@ -3910,10 +5634,11 @@ struct ChainContextFormat2_5
       &intersected_cache
     };
 
+    hb_set_t active_classes;
+    input_class_def.intersected_classes (&c->parent_active_glyphs (), &active_classes);
+
     + hb_enumerate (ruleSet)
-    | hb_filter ([&] (unsigned _)
-    { return input_class_def.intersects_class (&c->parent_active_glyphs (), _); },
-		 hb_first)
+    | hb_filter (active_classes, hb_first)
     | hb_apply ([&] (const hb_pair_t<unsigned, const typename Types::template OffsetTo<ChainRuleSet>&> _)
                 {
                   const ChainRuleSet& chainrule_set = this+_.second;
@@ -3933,7 +5658,10 @@ struct ChainContextFormat2_5
     const ClassDef &input_class_def = this+inputClassDef;
     const ClassDef &lookahead_class_def = this+lookaheadClassDef;
 
-    hb_map_t caches[3] = {};
+    hb_set_t caches[3] = {};
+    backtrack_class_def.intersected_classes (c->glyphs, &caches[0]);
+    input_class_def.intersected_classes (c->glyphs, &caches[1]);
+    lookahead_class_def.intersected_classes (c->glyphs, &caches[2]);
     struct ChainContextClosureLookupContext lookup_context = {
       {intersects_class, nullptr},
       ContextFormat::ClassBasedContext,
@@ -3946,8 +5674,7 @@ struct ChainContextFormat2_5
     + hb_iter (ruleSet)
     | hb_map (hb_add (this))
     | hb_enumerate
-    | hb_filter([&] (unsigned klass)
-    { return input_class_def.intersects_class (c->glyphs, klass); }, hb_first)
+    | hb_filter (caches[1], hb_first)
     | hb_map (hb_second)
     | hb_apply ([&] (const ChainRuleSet &_)
     { _.closure_lookups (c, lookup_context); })
@@ -3960,21 +5687,52 @@ struct ChainContextFormat2_5
   {
     (this+coverage).collect_coverage (c->input);
 
-    const ClassDef &backtrack_class_def = this+backtrackClassDef;
-    const ClassDef &input_class_def = this+inputClassDef;
-    const ClassDef &lookahead_class_def = this+lookaheadClassDef;
+    /* Rules repeat classes, and can be shared.  Collect the class values
+     * first, such that each ClassDef is walked once instead of per value. */
+    hb_set_t backtrack_classes, input_classes, lookahead_classes;
+    hb_set_t *before = c->before;
+    hb_set_t *input  = c->input;
+    hb_set_t *after  = c->after;
+    c->before = &backtrack_classes;
+    c->input  = &input_classes;
+    c->after  = &lookahead_classes;
 
     struct ChainContextCollectGlyphsLookupContext lookup_context = {
-      {collect_class},
-      {&backtrack_class_def,
-       &input_class_def,
-       &lookahead_class_def}
+      {collect_glyph},
+      {nullptr, nullptr, nullptr}
     };
 
     + hb_iter (ruleSet)
     | hb_map (hb_add (this))
     | hb_apply ([&] (const ChainRuleSet &_) { _.collect_glyphs (c, lookup_context); })
     ;
+
+    c->before = before;
+    c->input  = input;
+    c->after  = after;
+
+    collect_classes (c->before, backtrack_classes, this+backtrackClassDef);
+    collect_classes (c->input, input_classes, this+inputClassDef);
+    collect_classes (c->after, lookahead_classes, this+lookaheadClassDef);
+  }
+
+  void collect_second_glyphs (hb_set_digest_t *digest) const
+  {
+    /* Ditto. */
+    hb_set_t input_classes, lookahead_classes;
+    + hb_iter (ruleSet)
+    | hb_map (hb_add (this))
+    | hb_apply ([digest, &input_classes, &lookahead_classes] (const ChainRuleSet &_)
+		{ _.collect_second_glyphs (digest, &input_classes, &lookahead_classes); })
+    ;
+
+    if (unlikely (input_classes.in_error () || lookahead_classes.in_error ()))
+    {
+      *digest = hb_set_digest_t::full ();
+      return;
+    }
+    (this+inputClassDef).collect_classes (digest, input_classes);
+    (this+lookaheadClassDef).collect_classes (digest, lookahead_classes);
   }
 
   bool would_apply (hb_would_apply_context_t *c) const
@@ -4008,13 +5766,24 @@ struct ChainContextFormat2_5
   struct external_cache_t
   {
     hb_ot_layout_binary_cache_t coverage;
+    hb_ot_layout_mapping_cache_t input_class;
+    hb_ot_layout_mapping_cache_t lookahead_class;
+    hb_ot_layout_ruleset_digest_t rule_sets[HB_VAR_ARRAY];
   };
   void *external_cache_create () const
   {
-    external_cache_t *cache = (external_cache_t *) hb_malloc (sizeof (external_cache_t));
+    unsigned count = ruleSet.len;
+    unsigned size = sizeof (external_cache_t) -
+		    HB_VAR_ARRAY * sizeof (hb_ot_layout_ruleset_digest_t) +
+		    count * sizeof (hb_ot_layout_ruleset_digest_t);
+    external_cache_t *cache = (external_cache_t *) hb_malloc (size);
     if (likely (cache))
     {
       cache->coverage.clear ();
+      cache->input_class.clear ();
+      cache->lookahead_class.clear ();
+      for (unsigned i = 0; i < count; i++)
+	(this+ruleSet[i]).collect_first_input_classes (&cache->rule_sets[i]);
     }
     return cache;
   }
@@ -4035,22 +5804,67 @@ struct ChainContextFormat2_5
     const ClassDef &input_class_def = this+inputClassDef;
     const ClassDef &lookahead_class_def = this+lookaheadClassDef;
 
+#ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
+    match_class_cache_data_t input_cache_data = {
+      &input_class_def,
+      cache ? &cache->input_class : nullptr
+    };
+    match_class_cache_data_t lookahead_cache_data = {
+      &lookahead_class_def,
+      cache ? &cache->lookahead_class : nullptr
+    };
+    const void *input_match_data = cached
+      ? static_cast<const void *> (&input_class_def)
+      : static_cast<const void *> (&input_cache_data);
+    const void *lookahead_match_data = cached
+      ? static_cast<const void *> (&lookahead_class_def)
+      : static_cast<const void *> (&lookahead_cache_data);
+    bool backtrack_uses_lookahead_cache =
+      !cached && &backtrack_class_def == &lookahead_class_def;
+    const void *backtrack_match_data = backtrack_uses_lookahead_cache
+      ? static_cast<const void *> (&lookahead_cache_data)
+      : static_cast<const void *> (&backtrack_class_def);
+#endif
+
     /* match_class_caches1 is slightly faster. Use it for lookahead,
      * which is typically longer. */
     struct ChainContextApplyLookupContext lookup_context = {
+#ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
+      {{cached && &backtrack_class_def == &lookahead_class_def ? match_class_cached1 :
+        backtrack_uses_lookahead_cache ? match_class_cache : match_class,
+        cached ? match_class_cached2 : match_class_cache,
+        cached ? match_class_cached1 : match_class_cache}},
+      {backtrack_match_data,
+       input_match_data,
+       lookahead_match_data},
+      cached ? get_class_cached2_value : get_class_cache_value
+#else
       {{cached && &backtrack_class_def == &lookahead_class_def ? match_class_cached1 : match_class,
         cached ? match_class_cached2 : match_class,
         cached ? match_class_cached1 : match_class}},
       {&backtrack_class_def,
        &input_class_def,
-       &lookahead_class_def}
+       &lookahead_class_def},
+      cached ? get_class_cached2_value : get_class_value
+#endif
     };
 
+#ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
+    index = cached
+         ? get_class_cached2 (input_class_def, c->buffer->cur())
+         : input_class_def.get_class (c->buffer->cur().codepoint, input_cache_data.cache);
+#else
     index = cached
          ? get_class_cached2 (input_class_def, c->buffer->cur())
           : input_class_def.get_class (c->buffer->cur().codepoint);
+#endif
     const ChainRuleSet &rule_set = this+ruleSet[index];
-    return_trace (rule_set.apply (c, lookup_context));
+#ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
+    const hb_ot_layout_ruleset_digest_t *digest = cache && index < ruleSet.len ? &cache->rule_sets[index] : nullptr;
+#else
+    const hb_ot_layout_ruleset_digest_t *digest = nullptr;
+#endif
+    return_trace (rule_set.apply (c, lookup_context, digest));
   }
 
   bool subset (hb_subset_context_t *c) const
@@ -4132,18 +5946,18 @@ struct ChainContextFormat2_5
 
   protected:
   HBUINT16	format;			/* Format identifier--format = 2 */
-  typename Types::template OffsetTo<Coverage>
+  typename Types::template LOffsetTo<Coverage>
 		coverage;		/* Offset to Coverage table--from
 					 * beginning of table */
-  typename Types::template OffsetTo<ClassDef>
+  typename Types::template LOffsetTo<ClassDef>
 		backtrackClassDef;	/* Offset to glyph ClassDef table
 					 * containing backtrack sequence
 					 * data--from beginning of table */
-  typename Types::template OffsetTo<ClassDef>
+  typename Types::template LOffsetTo<ClassDef>
 		inputClassDef;		/* Offset to glyph ClassDef
 					 * table containing input sequence
 					 * data--from beginning of table */
-  typename Types::template OffsetTo<ClassDef>
+  typename Types::template LOffsetTo<ClassDef>
 		lookaheadClassDef;	/* Offset to glyph ClassDef table
 					 * containing lookahead sequence
 					 * data--from beginning of table */
@@ -4151,9 +5965,10 @@ struct ChainContextFormat2_5
 		ruleSet;		/* Array of ChainRuleSet tables
 					 * ordered by class */
   public:
-  DEFINE_SIZE_ARRAY (4 + 4 * Types::size, ruleSet);
+  DEFINE_SIZE_ARRAY (4 + 4 * Types::LOffset::static_size, ruleSet);
 };
 
+template <typename Types>
 struct ChainContextFormat3
 {
   using RuleSet = OT::RuleSet<SmallTypes>;
@@ -4172,16 +5987,16 @@ struct ChainContextFormat3
       {this, this, this}
     };
     return chain_context_intersects (glyphs,
-				     backtrack.len, (const HBUINT16 *) backtrack.arrayZ,
-				     input.len, (const HBUINT16 *) input.arrayZ + 1,
-				     lookahead.len, (const HBUINT16 *) lookahead.arrayZ,
+				     backtrack.len, backtrack.arrayZ,
+				     input.len, input.arrayZ + 1,
+				     lookahead.len, lookahead.arrayZ,
 				     lookup_context);
   }
 
   bool may_have_non_1to1 () const
   { return true; }
 
-  void closure (hb_closure_context_t *c) const
+  void depend (hb_depend_context_t *c) const
   {
     const auto &input = StructAfter<decltype (inputX)> (backtrack);
 
@@ -4191,20 +6006,57 @@ struct ChainContextFormat3
     hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
     if (unlikely (!cur_active_glyphs))
       return;
-    get_coverage ().intersect_set (c->previous_parent_active_glyphs (),
-				   *cur_active_glyphs);
+    get_coverage ().intersect_set (*c->glyphs, *cur_active_glyphs);
 
     const auto &lookahead = StructAfter<decltype (lookaheadX)> (input);
     const auto &lookup = StructAfter<decltype (lookupX)> (lookahead);
+    ChainContextDependLookupContext lookup_context = {
+      {intersects_coverage, intersected_coverage_glyphs},
+      ContextFormat::CoverageBasedContext,
+      {this, this, this},
+      {nullptr, nullptr, nullptr},  /* intersects_cache */
+      nullptr                        /* intersected_glyphs_cache */
+    };
+    chain_context_depend_lookup (c,
+				 backtrack.len, (const HBUINT16 *) backtrack.arrayZ,
+				 input.len, (const HBUINT16 *) input.arrayZ + 1,
+				 lookahead.len, (const HBUINT16 *) lookahead.arrayZ,
+				 lookup.len, lookup.arrayZ,
+				 this,
+				 input[0], lookup_context);
+
+    c->pop_cur_done_glyphs ();
+  }
+
+  void closure (hb_closure_context_t *c) const
+  {
+    const auto &input = StructAfter<decltype (inputX)> (backtrack);
+
+    if (!(this+input[0]).intersects (c->glyphs))
+      return;
+
+    const auto &lookahead = StructAfter<decltype (lookaheadX)> (input);
+    const auto &lookup = StructAfter<decltype (lookupX)> (lookahead);
+    if (unlikely (!c->spend_coverages (this, backtrack) ||
+		  !c->spend_coverages (this, input) ||
+		  !c->spend_coverages (this, lookahead)))
+      return;
+
+    hb_set_t* cur_active_glyphs = c->push_cur_active_glyphs ();
+    if (unlikely (!cur_active_glyphs))
+      return;
+    get_coverage ().intersect_set (c->previous_parent_active_glyphs (),
+				   *cur_active_glyphs);
+
     struct ChainContextClosureLookupContext lookup_context = {
       {intersects_coverage, intersected_coverage_glyphs},
       ContextFormat::CoverageBasedContext,
       {this, this, this}
     };
     chain_context_closure_lookup (c,
-				  backtrack.len, (const HBUINT16 *) backtrack.arrayZ,
-				  input.len, (const HBUINT16 *) input.arrayZ + 1,
-				  lookahead.len, (const HBUINT16 *) lookahead.arrayZ,
+				  backtrack.len, backtrack.arrayZ,
+				  input.len, input.arrayZ + 1,
+				  lookahead.len, lookahead.arrayZ,
 				  lookup.len, lookup.arrayZ,
 				  0, lookup_context);
 
@@ -4238,11 +6090,23 @@ struct ChainContextFormat3
       {this, this, this}
     };
     chain_context_collect_glyphs_lookup (c,
-					 backtrack.len, (const HBUINT16 *) backtrack.arrayZ,
-					 input.len, (const HBUINT16 *) input.arrayZ + 1,
-					 lookahead.len, (const HBUINT16 *) lookahead.arrayZ,
+					 backtrack.len, backtrack.arrayZ,
+					 input.len, input.arrayZ + 1,
+					 lookahead.len, lookahead.arrayZ,
 					 lookup.len, lookup.arrayZ,
 					 lookup_context);
+  }
+
+  void collect_second_glyphs (hb_set_digest_t *digest) const
+  {
+    const auto &input = StructAfter<decltype (inputX)> (backtrack);
+    const auto &lookahead = StructAfter<decltype (lookaheadX)> (input);
+    if (input.len > 1)
+      (this+input[1]).collect_coverage (digest);
+    else if (lookahead.len)
+      (this+lookahead[0]).collect_coverage (digest);
+    else
+      *digest = hb_set_digest_t::full ();
   }
 
   bool would_apply (hb_would_apply_context_t *c) const
@@ -4255,9 +6119,9 @@ struct ChainContextFormat3
       {this, this, this}
     };
     return chain_context_would_apply_lookup (c,
-					     backtrack.len, (const HBUINT16 *) backtrack.arrayZ,
-					     input.len, (const HBUINT16 *) input.arrayZ + 1,
-					     lookahead.len, (const HBUINT16 *) lookahead.arrayZ,
+					     backtrack.len, backtrack.arrayZ,
+					     input.len, input.arrayZ + 1,
+					     lookahead.len, lookahead.arrayZ,
 					     lookup.len, lookup.arrayZ, lookup_context);
   }
 
@@ -4282,9 +6146,9 @@ struct ChainContextFormat3
       {this, this, this}
     };
     return_trace (chain_context_apply_lookup (c,
-					      backtrack.len, (const HBUINT16 *) backtrack.arrayZ,
-					      input.len, (const HBUINT16 *) input.arrayZ + 1,
-					      lookahead.len, (const HBUINT16 *) lookahead.arrayZ,
+					      backtrack.len, backtrack.arrayZ,
+					      input.len, input.arrayZ + 1,
+					      lookahead.len, lookahead.arrayZ,
 					      lookup.len, lookup.arrayZ, lookup_context));
   }
 
@@ -4293,10 +6157,8 @@ struct ChainContextFormat3
   bool serialize_coverage_offsets (hb_subset_context_t *c, Iterator it, const void* base) const
   {
     TRACE_SERIALIZE (this);
-    auto *out = c->serializer->start_embed<Array16OfOffset16To<Coverage>> ();
-
-    if (unlikely (!c->serializer->allocate_size<HBUINT16> (HBUINT16::static_size)))
-      return_trace (false);
+    auto *out = c->serializer->start_embed<Array16Of<typename Types::template OffsetTo<Coverage>>> ();
+    if (unlikely (!out->serialize (c->serializer, 0u))) return_trace (false);
 
     for (auto& offset : it) {
       auto *o = out->serialize_append (c->serializer);
@@ -4352,15 +6214,15 @@ struct ChainContextFormat3
 
   protected:
   HBUINT16	format;			/* Format identifier--format = 3 */
-  Array16OfOffset16To<Coverage>
+  Array16Of<typename Types::template OffsetTo<Coverage>>
 		backtrack;		/* Array of coverage tables
 					 * in backtracking sequence, in  glyph
 					 * sequence order */
-  Array16OfOffset16To<Coverage>
+  Array16Of<typename Types::template OffsetTo<Coverage>>
 		inputX		;	/* Array of coverage
 					 * tables in input sequence, in glyph
 					 * sequence order */
-  Array16OfOffset16To<Coverage>
+  Array16Of<typename Types::template OffsetTo<Coverage>>
 		lookaheadX;		/* Array of coverage tables
 					 * in lookahead sequence, in glyph
 					 * sequence order */
@@ -4395,10 +6257,12 @@ struct ChainContext
   struct { HBUINT16 v; }		format;	/* Format identifier */
   ChainContextFormat1_4<SmallTypes>	format1;
   ChainContextFormat2_5<SmallTypes>	format2;
-  ChainContextFormat3			format3;
+  ChainContextFormat3<SmallTypes>	format3;
 #ifndef HB_NO_BEYOND_64K
   ChainContextFormat1_4<MediumTypes>	format4;
   ChainContextFormat2_5<MediumTypes>	format5;
+  /* The beyond-64k spec adds sequence-context format 6, but no
+   * corresponding chained-context coverage format. */
 #endif
   } u;
 };
@@ -4539,9 +6403,16 @@ struct hb_ot_layout_lookup_accelerator_t
     hb_accelerate_subtables_context_t c_accelerate_subtables (thiz->subtables);
     lookup.dispatch (&c_accelerate_subtables);
 
+    /* Invalid subtables do not collect and leave zeroed tail entries
+     * (see the calloc note above); trim them so the apply paths never
+     * see a null apply func. */
+    while (count && !thiz->subtables[count - 1].apply_func)
+      count--;
+
     thiz->digest.init ();
     for (auto& subtable : hb_iter (thiz->subtables, count))
       thiz->digest.union_ (subtable.digest);
+    thiz->digest_second = c_accelerate_subtables.digest_second;
 
     thiz->count = count;
 
@@ -4572,7 +6443,19 @@ struct hb_ot_layout_lookup_accelerator_t
 #endif
   bool apply (hb_ot_apply_context_t *c, bool use_cache) const
   {
-    c->lookup_accel = this;
+    if (count == 1)
+    {
+      /* The accelerator digest is the union of the subtable digests, so
+       * for a single subtable it equals that subtable's digest, which the
+       * caller has already tested; skip the redundant retest. Zeroed
+       * invalid entries were trimmed at create time, so the subtable is
+       * always valid here. */
+#ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
+      if (use_cache)
+	return subtables[0].apply_cached_no_digest (c);
+#endif
+      return subtables[0].apply_no_digest (c);
+    }
 #ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
     if (use_cache)
     {
@@ -4612,6 +6495,7 @@ struct hb_ot_layout_lookup_accelerator_t
 
 
   hb_set_digest_t digest;
+  hb_set_digest_t digest_second;
   private:
   unsigned count = 0; /* Number of subtables in the array. */
 #ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
@@ -4620,51 +6504,76 @@ struct hb_ot_layout_lookup_accelerator_t
   hb_accelerate_subtables_context_t::hb_applicable_t subtables[HB_VAR_ARRAY];
 };
 
-template <typename Types>
-struct GSUBGPOSVersion1_2
+struct GSUBGPOS
 {
-  friend struct GSUBGPOS;
+  using LookupListT = LookupList<SmallTypes>;
+  using LookupList2T = LookupList<MediumTypes>;
+  template <typename TLookup>
+  using TLookupList = List16OfOffsetTo<TLookup, typename SmallTypes::HBLUINT>;
+  template <typename TLookup>
+  using TLookupList2 = List16OfOffsetTo<TLookup, typename MediumTypes::HBLUINT>;
+  template <typename TLookup>
+  using TLookupOffsetList = LookupOffsetList<TLookup, typename SmallTypes::HBLUINT>;
+  template <typename TLookup>
+  using TLookupOffsetList2 = LookupOffsetList<TLookup, typename MediumTypes::HBLUINT>;
 
-  protected:
-  FixedVersion<>version;	/* Version of the GSUB/GPOS table--initially set
-				 * to 0x00010000u */
-  typename Types:: template OffsetTo<ScriptList>
-		scriptList;	/* ScriptList table */
-  typename Types::template OffsetTo<FeatureList>
-		featureList;	/* FeatureList table */
-  typename Types::template OffsetTo<LookupList<Types>>
-		lookupList;	/* LookupList table */
-  Offset32To<FeatureVariations>
-		featureVars;	/* Offset to Feature Variations
-				   table--from beginning of table
-				 * (may be NULL).  Introduced
-				 * in version 0x00010001. */
-  public:
-  DEFINE_SIZE_MIN (4 + 3 * Types::size);
-
-  unsigned int get_size () const
+  size_t get_size () const
   {
+    if (version.major != 1) return version.static_size;
+
     return min_size +
-	   (version.to_int () >= 0x00010001u ? featureVars.static_size : 0);
+	   (version.to_int () >= 0x00010001u ? featureVars.static_size : 0) +
+#ifndef HB_NO_BEYOND_64K
+	   (version.to_int () >= 0x00010002u ? 3 * Offset32::static_size : 0)
+#else
+	   0
+#endif
+	   ;
   }
 
-  const typename Types::template OffsetTo<LookupList<Types>>* get_lookup_list_offset () const
+  const ScriptList &get_script_list () const
   {
-    return &lookupList;
+#ifndef HB_NO_BEYOND_64K
+    if (version.to_int () >= 0x00010002u && scriptList2) return this + scriptList2;
+#endif
+    return this + scriptList;
   }
-
+  const FeatureList &get_feature_list () const
+  {
+#ifndef HB_NO_BEYOND_64K
+    if (version.to_int () >= 0x00010002u && featureList2) return this + featureList2;
+#endif
+    return this + featureList;
+  }
   template <typename TLookup>
   bool sanitize (hb_sanitize_context_t *c) const
   {
     TRACE_SANITIZE (this);
-    typedef List16OfOffsetTo<TLookup, typename Types::HBUINT> TLookupList;
-    if (unlikely (!(scriptList.sanitize (c, this) &&
-		    featureList.sanitize (c, this) &&
-		    reinterpret_cast<const typename Types::template OffsetTo<TLookupList> &> (lookupList).sanitize (c, this))))
+    if (unlikely (!version.sanitize (c) ||
+		  version.major != 1 ||
+		  !c->check_range (this, get_size ())))
+      return_trace (false);
+    hb_barrier ();
+
+    bool script_list_ok = scriptList.sanitize (c, this);
+    bool feature_list_ok = featureList.sanitize (c, this);
+    bool lookup_list_ok = typed_lookup_list_offset<TLookup> ().sanitize (c, this);
+
+#ifndef HB_NO_BEYOND_64K
+    if (version.to_int () >= 0x00010002u)
+    {
+      if (scriptList2) script_list_ok = scriptList2.sanitize (c, this);
+      if (featureList2) feature_list_ok = featureList2.sanitize (c, this);
+      if (lookupList2) lookup_list_ok = typed_lookup_list2_offset<TLookup> ().sanitize (c, this);
+    }
+#endif
+
+    if (unlikely (!(script_list_ok && feature_list_ok && lookup_list_ok)))
       return_trace (false);
 
 #ifndef HB_NO_VAR
-    if (unlikely (!(version.to_int () < 0x00010001u || featureVars.sanitize (c, this))))
+    if (unlikely (!(version.to_int () < 0x00010001u ||
+		    featureVars.sanitize (c, this, &get_feature_list ()))))
       return_trace (false);
 #endif
 
@@ -4675,145 +6584,125 @@ struct GSUBGPOSVersion1_2
   bool subset (hb_subset_layout_context_t *c) const
   {
     TRACE_SUBSET (this);
+    if (version.major != 1) return_trace (false);
 
     auto *out = c->subset_context->serializer->start_embed (this);
     if (unlikely (!c->subset_context->serializer->extend_min (out))) return_trace (false);
 
     out->version = version;
 
-    typedef LookupOffsetList<TLookup, typename Types::HBUINT> TLookupList;
-    reinterpret_cast<typename Types::template OffsetTo<TLookupList> &> (out->lookupList)
-	.serialize_subset (c->subset_context,
-			   reinterpret_cast<const typename Types::template OffsetTo<TLookupList> &> (lookupList),
-			   this,
-			   c);
+#ifndef HB_NO_BEYOND_64K
+    if (version.to_int () >= 0x00010002u)
+    {
+      if (unlikely (!c->subset_context->serializer->extend_size (out, get_size ())))
+        return_trace (false);
 
-    reinterpret_cast<typename Types::template OffsetTo<RecordListOfFeature> &> (out->featureList)
-	.serialize_subset (c->subset_context,
-			   reinterpret_cast<const typename Types::template OffsetTo<RecordListOfFeature> &> (featureList),
-			   this,
-			   c);
+      out->scriptList = 0;
+      out->featureList = 0;
+      out->lookupList = 0;
 
-    out->scriptList.serialize_subset (c->subset_context,
-				      scriptList,
-				      this,
-				      c);
+      if (lookupList2)
+	serialize_subset_offset (c->subset_context, out->lookupList2,
+				 subset_lookup_list2_offset<TLookup> (),
+				 this, c);
+      else
+	/* LookupList2 entries are 32-bit; a 16-bit source list stays
+	 * behind the 16-bit lookupList, which readers fall back to when
+	 * lookupList2 is null. */
+	serialize_subset_offset (c->subset_context, out->lookupList,
+				 subset_lookup_list_offset<TLookup> (),
+				 this, c);
+
+      if (featureList2)
+	serialize_subset_offset (c->subset_context, out->featureList2,
+				 subset_feature_list2_offset (),
+				 this, c);
+      else
+	serialize_subset_offset (c->subset_context, out->featureList2,
+				 subset_feature_list_offset (),
+				 this, c);
+
+      if (scriptList2)
+	serialize_subset_offset (c->subset_context, out->scriptList2, scriptList2, this, c);
+      else
+	serialize_subset_offset (c->subset_context, out->scriptList2, scriptList, this, c);
+    }
+    else
+#endif
+    {
+      /* Written with the v1.0/v1.1 layout, whose header has none of the
+       * 32-bit v1.2 offsets; a v1.2 source must be recorded as v1.1 so
+       * the header matches what is actually serialized. */
+      if (version.to_int () >= 0x00010002u)
+	out->version.minor = 1;
+
+      out->subset_lookup_list_offset<TLookup> ()
+	  .serialize_subset (c->subset_context,
+			     subset_lookup_list_offset<TLookup> (),
+			     this,
+			     c);
+
+      out->subset_feature_list_offset ()
+	  .serialize_subset (c->subset_context,
+			     subset_feature_list_offset (),
+			     this,
+			     c);
+
+      out->scriptList.serialize_subset (c->subset_context,
+					scriptList,
+					this,
+					c);
+    }
 
 #ifndef HB_NO_VAR
     if (version.to_int () >= 0x00010001u)
     {
       auto snapshot = c->subset_context->serializer->snapshot ();
-      if (!c->subset_context->serializer->extend_min (&out->featureVars))
+      if (out->version.to_int () < 0x00010002u &&
+	  !c->subset_context->serializer->extend_min (&out->featureVars))
         return_trace (false);
 
       // if all axes are pinned all feature vars are dropped.
       bool ret = !c->subset_context->plan->all_axes_pinned
                  && out->featureVars.serialize_subset (c->subset_context, featureVars, this, c);
-      if (!ret && version.major == 1)
+      if (!ret)
       {
-        c->subset_context->serializer->revert (snapshot);
-	out->version.major = 1;
-	out->version.minor = 0;
+        out->featureVars = 0;
+	if (out->version.to_int () < 0x00010002u)
+	{
+	  c->subset_context->serializer->revert (snapshot);
+	  out->version.major = 1;
+	  out->version.minor = 0;
+	}
       }
     }
 #endif
 
     return_trace (true);
   }
-};
 
-struct GSUBGPOS
-{
-  unsigned int get_size () const
-  {
-    switch (u.version.major) {
-    case 1: hb_barrier (); return u.version1.get_size ();
-#ifndef HB_NO_BEYOND_64K
-    case 2: hb_barrier (); return u.version2.get_size ();
-#endif
-    default: return u.version.static_size;
-    }
-  }
-
-  template <typename TLookup>
-  bool sanitize (hb_sanitize_context_t *c) const
-  {
-    TRACE_SANITIZE (this);
-    if (unlikely (!u.version.sanitize (c))) return_trace (false);
-    hb_barrier ();
-    switch (u.version.major) {
-    case 1: hb_barrier (); return_trace (u.version1.sanitize<TLookup> (c));
-#ifndef HB_NO_BEYOND_64K
-    case 2: hb_barrier (); return_trace (u.version2.sanitize<TLookup> (c));
-#endif
-    default: return_trace (true);
-    }
-  }
-
-  template <typename TLookup>
-  bool subset (hb_subset_layout_context_t *c) const
-  {
-    switch (u.version.major) {
-    case 1: hb_barrier (); return u.version1.subset<TLookup> (c);
-#ifndef HB_NO_BEYOND_64K
-    case 2: hb_barrier (); return u.version2.subset<TLookup> (c);
-#endif
-    default: return false;
-    }
-  }
-
-  const ScriptList &get_script_list () const
-  {
-    switch (u.version.major) {
-    case 1: hb_barrier (); return this+u.version1.scriptList;
-#ifndef HB_NO_BEYOND_64K
-    case 2: hb_barrier (); return this+u.version2.scriptList;
-#endif
-    default: return Null (ScriptList);
-    }
-  }
-  const FeatureList &get_feature_list () const
-  {
-    switch (u.version.major) {
-    case 1: hb_barrier (); return this+u.version1.featureList;
-#ifndef HB_NO_BEYOND_64K
-    case 2: hb_barrier (); return this+u.version2.featureList;
-#endif
-    default: return Null (FeatureList);
-    }
-  }
   unsigned int get_lookup_count () const
   {
-    switch (u.version.major) {
-    case 1: hb_barrier (); return (this+u.version1.lookupList).len;
 #ifndef HB_NO_BEYOND_64K
-    case 2: hb_barrier (); return (this+u.version2.lookupList).len;
+    if (version.to_int () >= 0x00010002u && lookupList2)
+      return (this + lookupList2).len;
 #endif
-    default: return 0;
-    }
+    return (this + lookupList).len;
   }
   const Lookup& get_lookup (unsigned int i) const
   {
-    switch (u.version.major) {
-    case 1: hb_barrier (); return (this+u.version1.lookupList)[i];
 #ifndef HB_NO_BEYOND_64K
-    case 2: hb_barrier (); return (this+u.version2.lookupList)[i];
+    if (version.to_int () >= 0x00010002u && lookupList2)
+      return (this + lookupList2)[i];
 #endif
-    default: return Null (Lookup);
-    }
+    return (this + lookupList)[i];
   }
   const FeatureVariations &get_feature_variations () const
   {
-    switch (u.version.major) {
-    case 1: hb_barrier (); return (u.version.to_int () >= 0x00010001u && hb_barrier () ? this+u.version1.featureVars : Null (FeatureVariations));
-#ifndef HB_NO_BEYOND_64K
-    case 2: hb_barrier (); return this+u.version2.featureVars;
-#endif
-    default: return Null (FeatureVariations);
-    }
+    return (version.to_int () >= 0x00010001u && hb_barrier ()) ? this+featureVars : Null (FeatureVariations);
   }
 
-  bool has_data () const { return u.version.to_int (); }
+  bool has_data () const { return version.to_int (); }
   unsigned int get_script_count () const
   { return get_script_list ().len; }
   const Tag& get_script_tag (unsigned int i) const
@@ -4850,12 +6739,44 @@ struct GSUBGPOS
 #endif
     return get_feature_variations ().find_index (coords, num_coords, index, instancer);
   }
+  bool get_feature_variations_state (const int *coords,
+				     unsigned int num_coords,
+				     unsigned int *index,
+				     ItemVarStoreInstancer *instancer,
+				     hb_vector_t<unsigned> *lookup_conditions) const
+  {
+    lookup_conditions->reset ();
+#ifdef HB_NO_VAR
+    *index = FeatureVariations::NOT_FOUND_INDEX;
+    return true;
+#else
+    find_variations_index (coords, num_coords, index, instancer);
+    return get_feature_variations ().collect_lookup_conditions (
+	coords,
+	num_coords,
+	instancer,
+	lookup_conditions);
+#endif
+  }
+  bool get_lookup_variations (unsigned feature_index,
+                              unsigned variations_index,
+                              hb_sorted_array_t<const unsigned> conditions,
+                              hb_set_t *lookup_indexes) const
+  {
+#ifdef HB_NO_VAR
+    return false;
+#else
+    return get_feature_variations ().get_lookup_variations (
+	feature_index, get_feature_variation (feature_index, variations_index),
+	conditions, lookup_indexes);
+#endif
+  }
   const Feature& get_feature_variation (unsigned int feature_index,
 					unsigned int variations_index) const
   {
 #ifndef HB_NO_VAR
     if (FeatureVariations::NOT_FOUND_INDEX != variations_index &&
-	u.version.to_int () >= 0x00010001u)
+	version.to_int () >= 0x00010001u)
     {
       const Feature *feature = get_feature_variations ().find_substitute (variations_index,
 									  feature_index);
@@ -4872,6 +6793,13 @@ struct GSUBGPOS
   {
 #ifndef HB_NO_VAR
     get_feature_variations ().collect_lookups (feature_indexes, feature_record_cond_idx_map, lookup_indexes);
+#endif
+  }
+
+  void collect_feature_variation_indices (hb_collect_variation_indices_context_t *c) const
+  {
+#ifndef HB_NO_VAR
+    get_feature_variations ().collect_variation_indices (c);
 #endif
   }
 
@@ -4962,31 +6890,44 @@ struct GSUBGPOS
   }
 
   void collect_name_ids (const hb_map_t *feature_index_map,
-                         hb_set_t *nameids_to_retain /* OUT */) const
+                         hb_set_t *nameids_to_retain, /* OUT */
+                         const hb_hashmap_t<unsigned, const Feature*> *feature_substitutes_map,
+                         const hb_hashmap_t<unsigned, hb::shared_ptr<hb_set_t>> *feature_record_cond_idx_map HB_UNUSED,
+                         const hb_set_t *catch_all_features,
+                         bool all_axes_pinned HB_UNUSED) const
   {
     unsigned count = get_feature_count ();
     for (unsigned i = 0 ; i < count; i++)
     {
       if (!feature_index_map->has (i)) continue;
       hb_tag_t tag = get_feature_tag (i);
-      get_feature (i).collect_name_ids (tag, nameids_to_retain);
+      const Feature *feature = &get_feature (i);
+      const Feature **substitute;
+      if (feature_substitutes_map->has (i, &substitute))
+      {
+        feature = *substitute;
+        if (catch_all_features->has (i))
+          get_feature (i).collect_name_ids (tag, nameids_to_retain);
+      }
+      feature->collect_name_ids (tag, nameids_to_retain);
     }
+#ifndef HB_NO_VAR
+    if (!all_axes_pinned)
+      get_feature_variations ().collect_name_ids (feature_index_map, feature_record_cond_idx_map,
+                                                  [this] (unsigned i) { return get_feature_tag (i); },
+                                                  nameids_to_retain);
+#endif
   }
 
   template <typename T>
   struct accelerator_t
   {
-    accelerator_t (hb_face_t *face)
+    accelerator_t (hb_face_t *face) : face (face)
     {
+      sanitized_table.init ();
       hb_sanitize_context_t sc;
       sc.lazy_some_gpos = true;
       this->table = sc.reference_table<T> (face);
-
-      if (unlikely (this->table->is_blocklisted (this->table.get_blob (), face)))
-      {
-	hb_blob_destroy (this->table.get_blob ());
-	this->table = hb_blob_get_empty ();
-      }
 
       this->lookup_count = table->get_lookup_count ();
 
@@ -5009,9 +6950,13 @@ struct GSUBGPOS
       }
       hb_free (this->accels);
       this->table.destroy ();
+      sanitized_table.fini ();
     }
 
     hb_blob_t *get_blob () const { return table.get_blob (); }
+
+    hb_blob_ptr_t<T> borrow_sanitized_table () const
+    { return sanitized_table.get_blob (); }
 
     hb_ot_layout_lookup_accelerator_t *get_accel (unsigned lookup_index) const
     {
@@ -5036,21 +6981,100 @@ struct GSUBGPOS
       return accel;
     }
 
+    /* Keep full sanitization independent of shaping's lazy sanitization. */
+    hb_face_t *face; /* Must be immediately before the lazy loader. */
+    hb_table_lazy_loader_t<T, 1> sanitized_table;
+
     hb_blob_ptr_t<T> table;
     unsigned int lookup_count;
     hb_atomic_t<hb_ot_layout_lookup_accelerator_t *> *accels;
   };
 
   protected:
-  union {
-  FixedVersion<>			version;	/* Version identifier */
-  GSUBGPOSVersion1_2<SmallTypes>	version1;
+  template <typename TLookup>
+  const Offset16To<TLookupList<TLookup>>& typed_lookup_list_offset () const
+  { return reinterpret_cast<const Offset16To<TLookupList<TLookup>>&> (lookupList); }
+
 #ifndef HB_NO_BEYOND_64K
-  GSUBGPOSVersion1_2<MediumTypes>	version2;
+  template <typename TLookup>
+  const Offset32To<TLookupList2<TLookup>>& typed_lookup_list2_offset () const
+  { return reinterpret_cast<const Offset32To<TLookupList2<TLookup>>&> (lookupList2); }
 #endif
-  } u;
+
+  template <typename TLookup>
+  const Offset16To<TLookupOffsetList<TLookup>>& subset_lookup_list_offset () const
+  { return reinterpret_cast<const Offset16To<TLookupOffsetList<TLookup>>&> (lookupList); }
+  template <typename TLookup>
+  Offset16To<TLookupOffsetList<TLookup>>& subset_lookup_list_offset ()
+  { return reinterpret_cast<Offset16To<TLookupOffsetList<TLookup>>&> (lookupList); }
+
+#ifndef HB_NO_BEYOND_64K
+  template <typename TLookup>
+  const Offset32To<TLookupOffsetList2<TLookup>>& subset_lookup_list2_offset () const
+  { return reinterpret_cast<const Offset32To<TLookupOffsetList2<TLookup>>&> (lookupList2); }
+#endif
+
+  const Offset16To<RecordListOfFeature>& subset_feature_list_offset () const
+  { return reinterpret_cast<const Offset16To<RecordListOfFeature>&> (featureList); }
+  Offset16To<RecordListOfFeature>& subset_feature_list_offset ()
+  { return reinterpret_cast<Offset16To<RecordListOfFeature>&> (featureList); }
+
+#ifndef HB_NO_BEYOND_64K
+  const Offset32To<RecordListOfFeature>& subset_feature_list2_offset () const
+  { return reinterpret_cast<const Offset32To<RecordListOfFeature>&> (featureList2); }
+#endif
+
+  const void* get_lookup_list_field_offset () const
+  {
+#ifndef HB_NO_BEYOND_64K
+    if (version.to_int () >= 0x00010002u && lookupList2) return &lookupList2;
+#endif
+    return &lookupList;
+  }
+
+  template <typename OffsetOut, typename OffsetIn, typename Base, typename ...Ts>
+  static bool serialize_subset_offset (hb_subset_context_t *c,
+				       OffsetOut& out,
+				       const OffsetIn& in,
+				       const Base *base,
+				       Ts&&... ds)
+  {
+    out = 0;
+    if (in.is_null ()) return false;
+
+    auto *s = c->serializer;
+    s->push ();
+    bool ret = c->dispatch (base+in, std::forward<Ts> (ds)...);
+    if (ret) s->add_link (out, s->pop_pack ());
+    else s->pop_discard ();
+    return ret;
+  }
+
+  FixedVersion<>version;	/* Version of the GSUB/GPOS table--initially set
+				 * to 0x00010000u */
+  Offset16To<ScriptList>
+		scriptList;	/* Offset to ScriptList table */
+  Offset16To<FeatureList>
+		featureList;	/* Offset to FeatureList table */
+  Offset16To<LookupListT>
+		lookupList;	/* Offset to LookupList table */
+  Offset32To<FeatureVariations>
+		featureVars;	/* Offset to Feature Variations table--from
+				 * beginning of table (may be NULL).
+				 * Introduced in version 0x00010001. */
+#ifndef HB_NO_BEYOND_64K
+  Offset32To<ScriptList>
+		scriptList2;	/* 32-bit offset to ScriptList table.
+				 * Introduced in version 0x00010002. */
+  Offset32To<FeatureList>
+		featureList2;	/* 32-bit offset to FeatureList table.
+				 * Introduced in version 0x00010002. */
+  Offset32To<LookupList2T>
+		lookupList2;	/* 32-bit offset to LookupList2 table.
+				 * Introduced in version 0x00010002. */
+#endif
   public:
-  DEFINE_SIZE_MIN (4);
+  DEFINE_SIZE_MIN (10);
 };
 
 
