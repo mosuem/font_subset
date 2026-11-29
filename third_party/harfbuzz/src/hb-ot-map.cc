@@ -33,6 +33,9 @@
 #include "hb-ot-map.hh"
 #include "hb-ot-shape.hh"
 #include "hb-ot-layout.hh"
+#ifndef HB_NO_AAT_SHAPE
+#include "hb-aat-layout.hh"
+#endif
 
 
 void hb_ot_map_t::collect_lookups (unsigned int table_index, hb_set_t *lookups_out) const
@@ -42,18 +45,9 @@ void hb_ot_map_t::collect_lookups (unsigned int table_index, hb_set_t *lookups_o
 }
 
 
-hb_ot_map_builder_t::hb_ot_map_builder_t (hb_face_t *face_,
-					  const hb_segment_properties_t &props_)
+void
+hb_ot_shape_langsys_t::init (hb_face_t *face, const hb_segment_properties_t &props)
 {
-  hb_memset (this, 0, sizeof (*this));
-
-  feature_infos.init ();
-  for (unsigned int table_index = 0; table_index < 2; table_index++)
-    stages[table_index].init ();
-
-  face = face_;
-  props = props_;
-
   /* Fetch script/language indices for GSUB/GPOS.  We need these later to skip
    * features not available in either table and not waste precious bits for them. */
 
@@ -85,13 +79,13 @@ hb_ot_map_builder_t::hb_ot_map_builder_t (hb_face_t *face_,
 					 language_tags,
 					 &language_index[table_index]);
   }
-}
 
-hb_ot_map_builder_t::~hb_ot_map_builder_t ()
-{
-  feature_infos.fini ();
-  for (unsigned int table_index = 0; table_index < 2; table_index++)
-    stages[table_index].fini ();
+#ifndef HB_NO_AAT_SHAPE
+  /* https://github.com/harfbuzz/harfbuzz/issues/2124 */
+  apply_morx = hb_aat_layout_has_substitution (face) &&
+	       (HB_DIRECTION_IS_HORIZONTAL (props.direction) || !hb_ot_layout_has_substitution (face));
+  aat_language = apply_morx ? hb_aat_layout_select_language (face, props.language) : 0;
+#endif
 }
 
 void hb_ot_map_builder_t::add_feature (hb_tag_t tag,
@@ -115,8 +109,8 @@ bool hb_ot_map_builder_t::has_feature (hb_tag_t tag)
   {
     if (hb_ot_layout_language_find_feature (face,
 					    table_tags[table_index],
-					    script_index[table_index],
-					    language_index[table_index],
+					    langsys.script_index[table_index],
+					    langsys.language_index[table_index],
 					    tag,
 					    nullptr))
       return true;
@@ -128,7 +122,7 @@ void
 hb_ot_map_builder_t::add_lookups (hb_ot_map_t  &m,
 				  unsigned int  table_index,
 				  unsigned int  feature_index,
-				  unsigned int  variations_index,
+				  const hb_ot_shape_plan_key_t &key,
 				  hb_mask_t     mask,
 				  bool          auto_zwnj,
 				  bool          auto_zwj,
@@ -136,38 +130,54 @@ hb_ot_map_builder_t::add_lookups (hb_ot_map_t  &m,
 				  bool          per_syllable,
 				  hb_tag_t      feature_tag)
 {
-  unsigned int lookup_indices[32];
-  unsigned int offset, len;
   unsigned int table_lookup_count;
 
   table_lookup_count = hb_ot_layout_table_get_lookup_count (face, table_tags[table_index]);
 
-  offset = 0;
-  do {
-    len = ARRAY_LENGTH (lookup_indices);
-    hb_ot_layout_feature_with_variations_get_lookups (face,
-						      table_tags[table_index],
-						      feature_index,
-						      variations_index,
-						      offset, &len,
-						      lookup_indices);
-
-    for (unsigned int i = 0; i < len; i++)
+  hb_set_t varied_lookups;
+  if (key.get_lookup_variations (face, table_index, feature_index, &varied_lookups))
+  {
+    if (unlikely (varied_lookups.in_error ()))
     {
-      if (lookup_indices[i] >= table_lookup_count)
+      m.lookups[table_index].ensure_error ();
+      return;
+    }
+    for (unsigned int lookup_index : varied_lookups)
+    {
+      if (lookup_index >= table_lookup_count)
 	continue;
       hb_ot_map_t::lookup_map_t *lookup = m.lookups[table_index].push ();
       lookup->mask = mask;
-      lookup->index = lookup_indices[i];
+      lookup->index = lookup_index;
       lookup->auto_zwnj = auto_zwnj;
       lookup->auto_zwj = auto_zwj;
       lookup->random = random;
       lookup->per_syllable = per_syllable;
       lookup->feature_tag = feature_tag;
     }
+    return;
+  }
 
-    offset += len;
-  } while (len == ARRAY_LENGTH (lookup_indices));
+  /* Resolve the feature once: under a FeatureVariations record that is a
+   * linear search of the substitution records, so don't repeat it per batch
+   * of lookup indices. */
+  auto lookup_indices = _hb_ot_layout_feature_with_variations_get_lookups (face,
+									   table_tags[table_index],
+									   feature_index,
+									   key.variations_index[table_index]);
+  for (unsigned int lookup_index : lookup_indices)
+  {
+    if (lookup_index >= table_lookup_count)
+      continue;
+    hb_ot_map_t::lookup_map_t *lookup = m.lookups[table_index].push ();
+    lookup->mask = mask;
+    lookup->index = lookup_index;
+    lookup->auto_zwnj = auto_zwnj;
+    lookup->auto_zwj = auto_zwj;
+    lookup->random = random;
+    lookup->per_syllable = per_syllable;
+    lookup->feature_tag = feature_tag;
+  }
 }
 
 
@@ -199,13 +209,13 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
 
   for (unsigned int table_index = 0; table_index < 2; table_index++)
   {
-    m.chosen_script[table_index] = chosen_script[table_index];
-    m.found_script[table_index] = found_script[table_index];
+    m.chosen_script[table_index] = langsys.chosen_script[table_index];
+    m.found_script[table_index] = langsys.found_script[table_index];
 
     hb_ot_layout_language_get_required_feature (face,
 						table_tags[table_index],
-						script_index[table_index],
-						language_index[table_index],
+						langsys.script_index[table_index],
+						langsys.language_index[table_index],
 						&required_feature_index[table_index],
 						&required_feature_tag[table_index]);
   }
@@ -243,8 +253,8 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
   for (unsigned int table_index = 0; table_index < 2; table_index++)
     hb_ot_layout_collect_features_map (face,
 				       table_tags[table_index],
-				       script_index[table_index],
-				       language_index[table_index],
+				       langsys.script_index[table_index],
+				       langsys.language_index[table_index],
 				       &feature_indices[table_index]);
 
   /* Allocate bits now */
@@ -265,7 +275,7 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
       /* Limit bits per feature. */
       bits_needed = hb_min (HB_OT_MAP_MAX_BITS, hb_bit_storage (info->max_value));
 
-    if (!info->max_value || next_bit + bits_needed >= global_bit_shift)
+    if (!info->max_value || next_bit + bits_needed > global_bit_shift)
       continue; /* Feature disabled, or not enough bits. */
 
     bool found = false;
@@ -321,6 +331,7 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
     }
     map->_1_mask = (1u << map->shift) & map->mask;
     map->needs_fallback = !found;
+    map->is_global = !!(info->flags & F_GLOBAL);
   }
   //feature_infos.shrink (0); /* Done with these */
   if (is_simple)
@@ -342,7 +353,7 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
 	  required_feature_stage[table_index] == stage)
 	add_lookups (m, table_index,
 		     required_feature_index[table_index],
-		     key.variations_index[table_index],
+		     key,
 		     global_bit_mask);
 
       for (auto &feature : m.features)
@@ -350,7 +361,7 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
 	if (feature.stage[table_index] == stage)
 	  add_lookups (m, table_index,
 		       feature.index[table_index],
-		       key.variations_index[table_index],
+		       key,
 		       feature.mask,
 		       feature.auto_zwnj,
 		       feature.auto_zwj,

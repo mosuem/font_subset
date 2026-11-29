@@ -55,16 +55,6 @@ static inline bool
 _hb_codepoint_is_regional_indicator (hb_codepoint_t u)
 { return hb_in_range<hb_codepoint_t> (u, 0x1F1E6u, 0x1F1FFu); }
 
-#ifndef HB_NO_AAT_SHAPE
-static inline bool
-_hb_apply_morx (hb_face_t *face, const hb_segment_properties_t &props)
-{
-  /* https://github.com/harfbuzz/harfbuzz/issues/2124 */
-  return hb_aat_layout_has_substitution (face) &&
-	 (HB_DIRECTION_IS_HORIZONTAL (props.direction) || !hb_ot_layout_has_substitution (face));
-}
-#endif
-
 /**
  * SECTION:hb-ot-shape
  * @title: hb-ot-shape
@@ -81,16 +71,17 @@ hb_ot_shape_collect_features (hb_ot_shape_planner_t          *planner,
 			      unsigned int                    num_user_features);
 
 hb_ot_shape_planner_t::hb_ot_shape_planner_t (hb_face_t                     *face,
-					      const hb_segment_properties_t &props) :
+					      const hb_segment_properties_t &props,
+					      const hb_ot_shape_langsys_t   &langsys) :
 						face (face),
 						props (props),
-						map (face, props)
+						map (face, langsys)
 #ifndef HB_NO_AAT_SHAPE
 						, aat_map (face, props)
-						, apply_morx (_hb_apply_morx (face, props))
+						, apply_morx (langsys.apply_morx)
 #endif
 {
-  shaper = hb_ot_shaper_categorize (props.script, props.direction, map.chosen_script[0]);
+  shaper = hb_ot_shaper_categorize (props.script, props.direction, langsys.chosen_script[0]);
 
   script_zero_marks = shaper->zero_width_marks != HB_OT_SHAPE_ZERO_WIDTH_MARKS_NONE;
   script_fallback_position = shaper->fallback_position;
@@ -107,6 +98,7 @@ hb_ot_shape_planner_t::compile (hb_ot_shape_plan_t           &plan,
 				const hb_ot_shape_plan_key_t &key)
 {
   plan.props = props;
+  plan.last_language.set_relaxed (props.language);
   plan.shaper = shaper;
   map.compile (plan.map, key);
 #ifndef HB_NO_AAT_SHAPE
@@ -159,41 +151,37 @@ hb_ot_shape_planner_t::compile (hb_ot_shape_plan_t           &plan,
   bool has_gsub = !apply_morx && hb_ot_layout_has_substitution (face);
 #endif
   bool has_gpos = !disable_gpos && hb_ot_layout_has_positioning (face);
-  if (false)
-    {}
+  plan.apply_gpos = has_gpos;
 #ifndef HB_NO_AAT_SHAPE
   /* Prefer GPOS over kerx if GSUB is present;
    * https://github.com/harfbuzz/harfbuzz/issues/3008 */
-  else if (has_kerx && !(has_gsub && has_gpos))
+  if (has_kerx && !(has_gsub && has_gpos))
+  {
+    plan.apply_kerx = true;
+    plan.apply_gpos = false;
+  }
+#endif
+
+  bool needs_kerning HB_UNUSED = !has_gpos_kern || !plan.apply_gpos;
+#ifndef HB_NO_AAT_SHAPE
+  if (needs_kerning && has_kerx)
     plan.apply_kerx = true;
 #endif
-  else if (has_gpos)
-    plan.apply_gpos = true;
-
-  if (!plan.apply_kerx && (!has_gpos_kern || !plan.apply_gpos))
-  {
-    if (false) {}
-#ifndef HB_NO_AAT_SHAPE
-    else if (has_kerx)
-      plan.apply_kerx = true;
-#endif
 #ifndef HB_NO_OT_KERN
-    else if (hb_ot_layout_has_kerning (face))
-      plan.apply_kern = script_fallback_position; // Not all shapers apply legacy `kern`
+  if (needs_kerning && !plan.apply_kerx && hb_ot_layout_has_kerning (face))
+    plan.apply_kern = script_fallback_position; // Not all shapers apply legacy `kern`
 #endif
-    else {}
-  }
 
   plan.apply_fallback_kern = script_fallback_position && !(plan.apply_gpos || plan.apply_kerx || plan.apply_kern);
 
   plan.zero_marks = script_zero_marks &&
-		    !plan.apply_kerx &&
+                    (!plan.apply_kerx || plan.apply_gpos) &&
 		    (!plan.apply_kern
 #ifndef HB_NO_OT_KERN
 		     || !hb_ot_layout_has_machine_kerning (face)
 #endif
 		    );
-  plan.has_gpos_mark = !!plan.map.get_1_mask (HB_TAG ('m','a','r','k'));
+  plan.has_gpos_mark = plan.apply_gpos && plan.map.get_1_mask (HB_TAG ('m','a','r','k'));
 
   plan.adjust_mark_positioning_when_zeroing = !plan.apply_gpos &&
 					      !plan.apply_kerx &&
@@ -225,12 +213,12 @@ hb_ot_shape_planner_t::compile (hb_ot_shape_plan_t           &plan,
 
 bool
 hb_ot_shape_plan_t::init0 (hb_face_t                     *face,
+			   const hb_segment_properties_t &props,
 			   const hb_shape_plan_key_t     *key)
 {
   map.init ();
 
-  hb_ot_shape_planner_t planner (face,
-				 key->props);
+  hb_ot_shape_planner_t planner (face, props, key->ot.langsys);
 
   hb_ot_shape_collect_features (&planner,
 				key->user_features,
@@ -254,7 +242,7 @@ hb_ot_shape_plan_t::init0 (hb_face_t                     *face,
 void
 hb_ot_shape_plan_t::fini ()
 {
-  if (shaper->data_destroy)
+  if (shaper && shaper->data_destroy)
     shaper->data_destroy (const_cast<void *> (data));
 
   map.fini ();
@@ -274,7 +262,7 @@ hb_ot_shape_plan_t::position (hb_font_t   *font,
   if (this->apply_gpos)
     map.position (this, font, buffer);
 #ifndef HB_NO_AAT_SHAPE
-  else if (this->apply_kerx)
+  if (this->apply_kerx)
     hb_aat_layout_position (this, font, buffer);
 #endif
 
@@ -376,6 +364,9 @@ hb_ot_shape_collect_features (hb_ot_shape_planner_t *planner,
       map->add_feature (horizontal_features[i]);
   else
   {
+    /* Keep a fallback mask when vertical kerning is requested. */
+    map->add_feature (HB_TAG ('v','k','r','n'), F_GLOBAL_HAS_FALLBACK, 0);
+
     /* We only apply `vert` feature. See:
      * https://github.com/harfbuzz/harfbuzz/commit/d71c0df2d17f4590d5611239577a6cb532c26528
      * https://lists.freedesktop.org/archives/harfbuzz/2013-August/003490.html */
@@ -468,7 +459,8 @@ struct hb_ot_shape_context_t
 /* Prepare */
 
 static void
-hb_set_unicode_props (hb_buffer_t *buffer)
+hb_set_unicode_props (hb_buffer_t *buffer,
+		      hb_mask_t    global_mask)
 {
   /* Implement enough of Unicode Graphemes here that shaping
    * in reverse-direction wouldn't break graphemes.  Namely,
@@ -482,6 +474,7 @@ hb_set_unicode_props (hb_buffer_t *buffer)
   hb_glyph_info_t *info = buffer->info;
   for (unsigned int i = 0; i < count; i++)
   {
+    info[i].mask = global_mask;
     _hb_glyph_info_set_unicode_props (&info[i], buffer);
 
     if (info[i].codepoint < 0x80)
@@ -519,6 +512,7 @@ hb_set_unicode_props (hb_buffer_t *buffer)
 	  _hb_unicode_is_emoji_Extended_Pictographic (info[i + 1].codepoint))
       {
 	i++;
+	info[i].mask = global_mask;
 	_hb_glyph_info_set_unicode_props (&info[i], buffer);
 	_hb_glyph_info_set_continuation (&info[i], buffer);
       }
@@ -744,16 +738,6 @@ hb_ot_shape_setup_masks_fraction (const hb_ot_shape_context_t *c)
 }
 
 static inline void
-hb_ot_shape_initialize_masks (const hb_ot_shape_context_t *c)
-{
-  hb_ot_map_t *map = &c->plan->map;
-  hb_buffer_t *buffer = c->buffer;
-
-  hb_mask_t global_mask = map->get_global_mask ();
-  buffer->reset_masks (global_mask);
-}
-
-static inline void
 hb_ot_shape_setup_masks (const hb_ot_shape_context_t *c)
 {
   hb_ot_map_t *map = &c->plan->map;
@@ -764,13 +748,26 @@ hb_ot_shape_setup_masks (const hb_ot_shape_context_t *c)
   if (c->plan->shaper->setup_masks)
     c->plan->shaper->setup_masks (c->plan, buffer, c->font);
 
+  /* Only pay for a cluster-order scan when it can save repeated buffer scans. */
+  bool check_order = c->num_user_features >= 4 && buffer->len >= 64;
+  auto order = hb_buffer_t::cluster_order_t::UNSORTED;
   for (unsigned int i = 0; i < c->num_user_features; i++)
   {
     const hb_feature_t *feature = &c->user_features[i];
     if (!(feature->start == HB_FEATURE_GLOBAL_START && feature->end == HB_FEATURE_GLOBAL_END)) {
       unsigned int shift;
-      hb_mask_t mask = map->get_mask (feature->tag, &shift);
-      buffer->set_masks (feature->value << shift, mask, feature->start, feature->end);
+      bool is_global;
+      hb_mask_t mask = map->get_mask (feature->tag, &shift, &is_global);
+      /* A later global request supersedes earlier ranges for this tag. */
+      if (!is_global && mask)
+      {
+	if (check_order)
+	{
+	  order = buffer->get_cluster_order ();
+	  check_order = false;
+	}
+	buffer->set_masks (feature->value << shift, mask, feature->start, feature->end, order);
+      }
     }
   }
 }
@@ -912,22 +909,29 @@ hb_ot_substitute_plan (const hb_ot_shape_context_t *c)
 {
   hb_buffer_t *buffer = c->buffer;
 
-  hb_ot_layout_substitute_start (c->font, buffer);
-
-  if (c->plan->fallback_glyph_classes)
-    hb_synthesize_glyph_classes (c->buffer);
-
 #ifndef HB_NO_AAT_SHAPE
   if (unlikely (c->plan->apply_morx))
   {
+    hb_ot_layout_substitute_start (c->font, buffer);
+
+    if (c->plan->fallback_glyph_classes)
+      hb_synthesize_glyph_classes (buffer);
+
     hb_aat_layout_substitute (c->plan, c->font, c->buffer,
 			      c->user_features, c->num_user_features);
-    c->buffer->update_digest ();
+    /* The buffer digest is only used by the OT lookup-apply loop;
+     * without GPOS ahead, nothing consumes it. */
+    if (c->plan->apply_gpos)
+      c->buffer->update_digest ();
   }
   else
 #endif
   {
-    c->buffer->update_digest ();
+    hb_ot_layout_substitute_start_with_digest (c->font, buffer);
+
+    if (c->plan->fallback_glyph_classes)
+      hb_synthesize_glyph_classes (buffer);
+
     c->plan->substitute (c->font, buffer);
   }
 }
@@ -973,8 +977,8 @@ hb_ot_substitute_post (const hb_ot_shape_context_t *c)
 static inline void
 adjust_mark_offsets (hb_glyph_position_t *pos)
 {
-  pos->x_offset -= pos->x_advance;
-  pos->y_offset -= pos->y_advance;
+  pos->x_offset = hb_saturate_sub (pos->x_offset, pos->x_advance);
+  pos->y_offset = hb_saturate_sub (pos->y_offset, pos->y_advance);
 }
 
 static inline void
@@ -1175,8 +1179,7 @@ hb_ot_shape_internal (hb_ot_shape_context_t *c)
 
   _hb_buffer_allocate_unicode_vars (c->buffer);
 
-  hb_ot_shape_initialize_masks (c);
-  hb_set_unicode_props (c->buffer);
+  hb_set_unicode_props (c->buffer, c->plan->map.get_global_mask ());
   hb_insert_dotted_circle (c->buffer, c->font);
 
   hb_form_clusters (c->buffer);
@@ -1240,13 +1243,14 @@ hb_ot_shape_plan_collect_lookups (hb_shape_plan_t *shape_plan,
  * hb_ot_shape_plan_get_feature_tags:
  * @shape_plan: A shaping plan
  * @start_offset: The index of first feature to retrieve
- * @tag_count: (inout): Input = the maximum number of features to return;
+ * @tag_count: (inout) (optional): Input = the maximum number of features to return;
  *                      Output = the actual number of features returned (may be zero)
- * @tags: (out) (array length=tag_count): The array of enabled feature
+ * @tags: (out caller-allocates) (array length=tag_count) (optional): The array of enabled feature tags.
+ *        May be `NULL` only if @tag_count is `NULL` or zero.
  *
  * Fetches the list of OpenType feature tags enabled for a shaping plan, if possible.
  *
- * Return value: Total number of feature tagss.
+ * Return value: Total number of feature tags.
  *
  * Since: 10.3.0
  */
@@ -1256,6 +1260,8 @@ hb_ot_shape_plan_get_feature_tags (hb_shape_plan_t *shape_plan,
 				   unsigned int    *tag_count, /* IN/OUT */
 				   hb_tag_t        *tags /* OUT */)
 {
+  if (tag_count && !tags) *tag_count = 0;
+
 #ifndef HB_NO_OT_SHAPE
   return shape_plan->ot.map.get_feature_tags (start_offset, tag_count, tags);
 #else
