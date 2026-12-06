@@ -86,8 +86,8 @@ hb_ms_setup_features (const hb_feature_t                *features,
 		      hb_vector_t<hb_ms_feature_t>      &feature_records, /* OUT */
 		      hb_vector_t<hb_ms_range_record_t> &range_records /* OUT */)
 {
-  feature_records.shrink(0);
-  range_records.shrink(0);
+  feature_records.clear ();
+  range_records.clear ();
 
   /* Sort features by start/end events. */
   hb_vector_t<hb_ms_feature_event_t> feature_events;
@@ -159,18 +159,19 @@ hb_ms_setup_features (const hb_feature_t                *features,
       range->index_last  = event->index - 1;
 
       last_index = event->index;
+
+      /* Drop the features that end here, all in one pass.  Removing each
+       * one at its own end event is quadratic in those that end together,
+       * as all global features do. */
+      unsigned int j = 0;
+      for (const auto &feature : active_features)
+        if (features[feature.order].end != last_index)
+          active_features.arrayZ[j++] = feature;
+      active_features.shrink (j, false);
     }
 
     if (event->start)
-    {
       active_features.push (event->feature);
-    }
-    else
-    {
-      auto *feature = active_features.lsearch (event->feature);
-      if (feature)
-        active_features.remove_ordered (feature - active_features.arrayZ);
-    }
   }
 
   if (!range_records.length) /* No active feature found. */
@@ -195,8 +196,8 @@ hb_ms_make_feature_ranges (hb_vector_t<hb_ms_feature_t>      &feature_records,
 			   hb_vector_t<hb_ms_features_t*>    &range_features, /* OUT */
 			   hb_vector_t<uint32_t>             &range_counts /* OUT */)
 {
-  range_features.shrink (0);
-  range_counts.shrink (0);
+  range_features.clear ();
+  range_counts.clear ();
 
   auto *last_range = &range_records[0];
   for (unsigned int i = chars_offset; i < chars_len; i++)
@@ -213,8 +214,8 @@ hb_ms_make_feature_ranges (hb_vector_t<hb_ms_feature_t>      &feature_records,
       auto *c = range_counts.push ();
       if (unlikely (!features || !c))
       {
-        range_features.shrink (0);
-        range_counts.shrink (0);
+        range_features.clear ();
+        range_counts.clear ();
         break;
       }
       *features = &range->features;

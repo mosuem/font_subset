@@ -41,15 +41,15 @@ namespace OT {
 
 struct DeviceRecord
 {
-  static unsigned int get_size (unsigned count)
-  { return hb_ceil_to_4 (min_size + count * HBUINT8::static_size); }
+  static size_t get_size (unsigned count)
+  { return hb_ceil_to_4 (hb_unsigned_mul_add_saturate (count, HBUINT8::static_size, min_size)); }
 
   template<typename Iterator,
 	   hb_requires (hb_is_iterator (Iterator))>
   bool serialize (hb_serialize_context_t *c,
 		  unsigned pixelSize,
 		  Iterator it,
-		  const hb_vector_t<hb_codepoint_pair_t> new_to_old_gid_list,
+		  hb_array_t<const hb_codepoint_pair_t> new_to_old_gid_list,
 		  unsigned num_glyphs)
   {
     TRACE_SERIALIZE (this);
@@ -87,8 +87,8 @@ struct hdmx
 {
   static constexpr hb_tag_t tableTag = HB_OT_TAG_hdmx;
 
-  unsigned int get_size () const
-  { return min_size + numRecords * sizeDeviceRecord; }
+  size_t get_size () const
+  { return hb_unsigned_mul_add_saturate (numRecords, sizeDeviceRecord, min_size); }
 
   template<typename Iterator,
 	   hb_requires (hb_is_iterator (Iterator))>
@@ -107,7 +107,9 @@ struct hdmx
     this->sizeDeviceRecord = DeviceRecord::get_size (num_glyphs);
 
     for (const hb_item_type<Iterator>& _ : +it)
-      c->start_embed<DeviceRecord> ()->serialize (c, _.first, _.second, new_to_old_gid_list, num_glyphs);
+      if (unlikely (!c->start_embed<DeviceRecord> ()->serialize (c, _.first, _.second,
+								  new_to_old_gid_list, num_glyphs)))
+	return_trace (false);
 
     return_trace (c->successful ());
   }
