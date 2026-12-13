@@ -289,7 +289,7 @@ struct hb_ot_font_t
 
   void check_serial (hb_font_t *font) const
   {
-    int font_serial = font->serial_coords.get_acquire ();
+    int font_serial = font->serial.get_acquire ();
     if (cached_serial.get_acquire () != font_serial)
     {
       /* These caches are dependent on scale and synthetic settings.
@@ -521,7 +521,7 @@ hb_ot_get_glyph_v_advances (hb_font_t* font, void* font_data,
   {
     hb_font_extents_t font_extents;
     font->get_h_extents_with_fallback (&font_extents);
-    hb_position_t advance = font_extents.descender - font_extents.ascender;
+    hb_position_t advance = hb_saturate_sub (font_extents.descender, font_extents.ascender);
     for (unsigned int i = 0; i < count; i++)
     {
       *first_advance = advance;
@@ -644,6 +644,8 @@ hb_ot_get_glyph_v_origins (hb_font_t *font,
   const hb_ot_font_t *ot_font = (const hb_ot_font_t *) font_data;
   const hb_ot_face_t *ot_face = ot_font->ot_face;
 
+  ot_font->check_serial (font);
+
   /* First, set all the x values to half the advance width. */
   font->get_glyph_h_advances (count,
 			      first_glyph, glyph_stride,
@@ -660,10 +662,15 @@ hb_ot_get_glyph_v_origins (hb_font_t *font,
    * Each one is responsible to free it before returning.
    */
   hb_ot_font_origin_cache_t *origin_cache = ot_font->v_origin.acquire_origin_cache ();
+  if (unlikely (!origin_cache))
+  {
+    // malloc failure. No y origin was written; let the caller fall back.
+    return false;
+  }
 
   /* If there is VORG, always use it. It uses VVAR for variations if necessary. */
   const OT::VORG &VORG = *ot_face->VORG;
-  if (origin_cache && VORG.has_data ())
+  if (VORG.has_data ())
   {
 #ifndef HB_NO_VAR
     if (!font->has_nonzero_coords)
@@ -724,7 +731,7 @@ hb_ot_get_glyph_v_origins (hb_font_t *font,
    * we use the top phantom point, deduced from vmtx,glyf[,gvar]. */
   const auto &vmtx = *ot_face->vmtx;
   const auto &glyf = *ot_face->glyf;
-  if (origin_cache && vmtx.has_data() && glyf.has_data ())
+  if (vmtx.has_data() && glyf.has_data ())
   {
     auto *scratch = glyf.acquire_scratch ();
     if (unlikely (!scratch))
@@ -732,9 +739,12 @@ hb_ot_get_glyph_v_origins (hb_font_t *font,
       ot_font->v_origin.release_origin_cache (origin_cache);
       return false;
     }
-    OT::hb_scalar_cache_t *gvar_cache = font->has_nonzero_coords ?
+    OT::hb_scalar_cache_t *gvar_cache = nullptr;
+#ifndef HB_NO_VAR
+    gvar_cache = font->has_nonzero_coords ?
 					ot_font->draw.acquire_gvar_cache (*ot_face->gvar) :
 					nullptr;
+#endif
 
     for (unsigned i = 0; i < count; i++)
     {
@@ -754,8 +764,10 @@ hb_ot_get_glyph_v_origins (hb_font_t *font,
       first_y = &StructAtOffsetUnaligned<hb_position_t> (first_y, y_stride);
     }
 
+#ifndef HB_NO_VAR
     if (gvar_cache)
       ot_font->draw.release_gvar_cache (gvar_cache);
+#endif
     glyf.release_scratch (scratch);
     ot_font->v_origin.release_origin_cache (origin_cache);
     return true;
@@ -763,11 +775,11 @@ hb_ot_get_glyph_v_origins (hb_font_t *font,
 
   /* Otherwise, use glyph extents to center the glyph vertically.
    * If getting glyph extents failed, just use the font ascender. */
-  if (origin_cache && font->has_glyph_extents_func ())
+  if (font->has_glyph_extents_func ())
   {
     hb_font_extents_t font_extents;
     font->get_h_extents_with_fallback (&font_extents);
-    hb_position_t font_advance = font_extents.ascender - font_extents.descender;
+    hb_position_t font_advance = hb_saturate_sub (font_extents.ascender, font_extents.descender);
 
     for (unsigned i = 0; i < count; i++)
     {
@@ -780,7 +792,8 @@ hb_ot_get_glyph_v_origins (hb_font_t *font,
       {
 	hb_glyph_extents_t extents = {0};
 	if (likely (font->get_glyph_extents (*first_glyph, &extents)))
-	  origin = extents.y_bearing + ((font_advance - -extents.height) >> 1);
+	  origin = hb_clamp_to<hb_position_t> ((int64_t) extents.y_bearing +
+					 (((int64_t) font_advance + extents.height) >> 1));
 	else
 	  origin = font_extents.ascender;
 
@@ -792,10 +805,13 @@ hb_ot_get_glyph_v_origins (hb_font_t *font,
       first_glyph = &StructAtOffsetUnaligned<hb_codepoint_t> (first_glyph, glyph_stride);
       first_y = &StructAtOffsetUnaligned<hb_position_t> (first_y, y_stride);
     }
+
+    ot_font->v_origin.release_origin_cache (origin_cache);
+    return true;
   }
 
   ot_font->v_origin.release_origin_cache (origin_cache);
-  return true;
+  return false;
 }
 #endif
 
@@ -826,6 +842,18 @@ hb_ot_get_glyph_extents (hb_font_t *font,
 #endif
 
   return false;
+}
+
+static hb_bool_t
+hb_ot_get_glyph_contour_point (hb_font_t *font,
+                               void *font_data,
+                               hb_codepoint_t glyph,
+                               unsigned point_index,
+                               hb_position_t *x, hb_position_t *y,
+                               void *user_data HB_UNUSED)
+{
+  const hb_ot_font_t *ot_font = (const hb_ot_font_t *) font_data;
+  return ot_font->ot_face->glyf->get_contour_point (font, glyph, point_index, x, y);
 }
 
 #ifndef HB_NO_OT_FONT_GLYPH_NAMES
@@ -897,31 +925,32 @@ hb_ot_draw_glyph_or_fail (hb_font_t *font,
 {
   const hb_ot_font_t *ot_font = (const hb_ot_font_t *) font_data;
   hb_draw_session_t draw_session {draw_funcs, draw_data};
-  bool ret = false;
 
   OT::hb_scalar_cache_t *gvar_cache = nullptr;
+#ifndef HB_NO_VAR
   if (font->num_coords)
   {
     ot_font->check_serial (font);
     gvar_cache = ot_font->draw.acquire_gvar_cache (*ot_font->ot_face->gvar);
   }
+#endif
+  HB_SCOPE_GUARD (ot_font->draw.release_gvar_cache (gvar_cache));
 
 #ifndef HB_NO_VAR_COMPOSITES
-  if (font->face->table.VARC->get_path (font, glyph, draw_session)) { ret = true; goto done; }
+  if (font->face->table.VARC->get_path (font, glyph, draw_session)) return true;
 #endif
   // Keep the following in synch with VARC::get_path_at()
-  if (font->face->table.glyf->get_path (font, glyph, draw_session, gvar_cache)) { ret = true; goto done; }
+  if (font->face->table.glyf->get_path (font, glyph, draw_session, gvar_cache,
+				       &draw_session.get_budget ())) return true;
 
 #ifndef HB_NO_CFF
-  if (font->face->table.cff2->get_path (font, glyph, draw_session)) { ret = true; goto done; }
-  if (font->face->table.cff1->get_path (font, glyph, draw_session)) { ret = true; goto done; }
+  if (font->face->table.cff2->get_path (font, glyph, draw_session,
+				       &draw_session.get_budget ())) return true;
+  if (font->face->table.cff1->get_path (font, glyph, draw_session,
+				       &draw_session.get_budget ())) return true;
 #endif
 
-done:
-
-  ot_font->draw.release_gvar_cache (gvar_cache);
-
-  return ret;
+  return false;
 }
 #endif
 
@@ -941,8 +970,8 @@ hb_ot_paint_glyph_or_fail (hb_font_t *font,
   if (font->face->table.SVG->paint_glyph (font, glyph, paint_funcs, paint_data)) return true;
 #endif
 #ifndef HB_NO_OT_FONT_BITMAP
-  if (font->face->table.CBDT->paint_glyph (font, glyph, paint_funcs, paint_data)) return true;
   if (font->face->table.sbix->paint_glyph (font, glyph, paint_funcs, paint_data)) return true;
+  if (font->face->table.CBDT->paint_glyph (font, glyph, paint_funcs, paint_data)) return true;
 #endif
 #endif
   return false;
@@ -979,7 +1008,9 @@ static struct hb_ot_font_funcs_lazy_loader_t : hb_font_funcs_lazy_loader_t<hb_ot
 #endif
 
     hb_font_funcs_set_glyph_extents_func (funcs, hb_ot_get_glyph_extents, nullptr, nullptr);
-    //hb_font_funcs_set_glyph_contour_point_func (funcs, hb_ot_get_glyph_contour_point, nullptr, nullptr);
+    /* Keep the implementation available without enabling it by default. */
+    if (false)
+      hb_font_funcs_set_glyph_contour_point_func (funcs, hb_ot_get_glyph_contour_point, nullptr, nullptr);
 
 #ifndef HB_NO_OT_FONT_GLYPH_NAMES
     hb_font_funcs_set_glyph_name_func (funcs, hb_ot_get_glyph_name, nullptr, nullptr);

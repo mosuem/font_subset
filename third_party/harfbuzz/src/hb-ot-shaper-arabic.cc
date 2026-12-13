@@ -35,6 +35,9 @@
 /* buffer var allocations */
 #define arabic_shaping_action() ot_shaper_var_u8_auxiliary() /* arabic shaping action */
 
+/* buffer **position** var allocations, used after GPOS */
+#define stch_advance() var.i32 /* advance used for stretching */
+
 #define HB_BUFFER_SCRATCH_FLAG_ARABIC_HAS_STCH HB_BUFFER_SCRATCH_FLAG_SHAPER0
 
 /* See:
@@ -213,9 +216,12 @@ collect_features_arabic (hb_ot_shape_planner_t *plan)
 
   map->add_gsub_pause (nullptr);
 
+  bool use_fallback = plan->props.script == HB_SCRIPT_ARABIC;
   for (unsigned int i = 0; i < ARABIC_NUM_FEATURES; i++)
   {
     bool has_fallback = plan->props.script == HB_SCRIPT_ARABIC && !FEATURE_IS_SYRIAC (arabic_features[i]);
+    if (use_fallback && has_fallback && map->has_feature (arabic_features[i]))
+      use_fallback = false;
     map->add_feature (arabic_features[i], F_MANUAL_ZWJ | (has_fallback ? F_HAS_FALLBACK : F_NONE));
     map->add_gsub_pause (nullptr);
   }
@@ -228,7 +234,7 @@ collect_features_arabic (hb_ot_shape_planner_t *plan)
   map->enable_feature (HB_TAG('r','l','i','g'), F_MANUAL_ZWJ | F_HAS_FALLBACK);
 
   if (plan->props.script == HB_SCRIPT_ARABIC)
-    map->add_gsub_pause (arabic_fallback_shape);
+    map->add_gsub_pause (use_fallback ? arabic_fallback_shape : nullptr);
 
    map->enable_feature (HB_TAG('c','a','l','t'), F_MANUAL_ZWJ);
    /* https://github.com/harfbuzz/harfbuzz/issues/1573 */
@@ -262,7 +268,6 @@ struct arabic_shape_plan_t
 
   mutable hb_atomic_t<arabic_fallback_plan_t *> fallback_plan;
 
-  unsigned int do_fallback : 1;
   unsigned int has_stch : 1;
 };
 
@@ -273,14 +278,9 @@ data_create_arabic (const hb_ot_shape_plan_t *plan)
   if (unlikely (!arabic_plan))
     return nullptr;
 
-  arabic_plan->do_fallback = plan->props.script == HB_SCRIPT_ARABIC;
   arabic_plan->has_stch = !!plan->map.get_1_mask (HB_TAG ('s','t','c','h'));
-  for (unsigned int i = 0; i < ARABIC_NUM_FEATURES; i++) {
-    arabic_plan->mask_array[i] = plan->map.get_1_mask (arabic_features[i]);
-    arabic_plan->do_fallback = arabic_plan->do_fallback &&
-			       (FEATURE_IS_SYRIAC (arabic_features[i]) ||
-				plan->map.needs_fallback (arabic_features[i]));
-  }
+  for (unsigned int i = 0; i < ARABIC_NUM_FEATURES; i++)
+    arabic_plan->mask_array[i] = plan->map.get_1_mask (arabic_features[i]) & ~plan->user_global_mask;
 
   return arabic_plan;
 }
@@ -421,9 +421,6 @@ arabic_fallback_shape (const hb_ot_shape_plan_t *plan,
 
   const arabic_shape_plan_t *arabic_plan = (const arabic_shape_plan_t *) plan->data;
 
-  if (!arabic_plan->do_fallback)
-    return false;
-
 retry:
   arabic_fallback_plan_t *fallback_plan = arabic_plan->fallback_plan;
   if (unlikely (!fallback_plan))
@@ -492,6 +489,9 @@ apply_stch (const hb_ot_shape_plan_t *plan HB_UNUSED,
    * First pass calculates the exact number of extra glyphs we need,
    * We then enlarge buffer to have that much room,
    * Second pass applies the stretch, copying things to the end of buffer.
+   *
+   * Cache glyph advances in the position scratch field during the first pass,
+   * for re-use these during the second pass.
    */
 
   int sign = font->x_scale < 0 ? -1 : +1;
@@ -531,15 +531,17 @@ apply_stch (const hb_ot_shape_plan_t *plan HB_UNUSED,
 	     hb_in_range<uint8_t> (info[i - 1].arabic_shaping_action(), STCH_FIXED, STCH_REPEATING))
       {
 	i--;
-	hb_position_t width = font->get_glyph_h_advance (info[i].codepoint);
+        if (step == MEASURE)
+          pos[i].stch_advance() = font->get_glyph_h_advance (info[i].codepoint);
+        hb_position_t width = pos[i].stch_advance();
 	if (info[i].arabic_shaping_action() == STCH_FIXED)
 	{
-	  w_fixed += width;
+	  w_fixed = hb_saturate_add (w_fixed, width);
 	  n_fixed++;
 	}
 	else
 	{
-	  w_repeating += width;
+	  w_repeating = hb_saturate_add (w_repeating, width);
 	  n_repeating++;
 	}
       }
@@ -551,7 +553,7 @@ apply_stch (const hb_ot_shape_plan_t *plan HB_UNUSED,
 	      HB_ARABIC_GENERAL_CATEGORY_IS_WORD (_hb_glyph_info_get_general_category (&info[context - 1]))))
       {
 	context--;
-	w_total += pos[context].x_advance;
+	w_total = hb_saturate_add (w_total, pos[context].x_advance);
       }
       i++; // Don't touch i again.
 
@@ -573,20 +575,22 @@ apply_stch (const hb_ot_shape_plan_t *plan HB_UNUSED,
 	w_remaining_signed = -w_remaining_signed;
 	w_repeating_signed = -w_repeating_signed;
       }
-      hb_position_t w_remaining = (hb_position_t) (w_total - w_fixed);
+      hb_position_t w_remaining = hb_saturate_sub (w_total, w_fixed);
       if (w_remaining_signed > w_repeating_signed && w_repeating_signed > 0)
 	n_copies = w_remaining_signed / w_repeating_signed - 1;
 
       /* See if we can improve the fit by adding an extra repeat and squeezing them together a bit. */
       hb_position_t extra_repeat_overlap = 0;
       int64_t shortfall = w_remaining_signed - w_repeating_signed * (n_copies + 1);
+      if (shortfall <= 0)
+	w_remaining = hb_clamp_to<hb_position_t> (-shortfall * sign);
       if (shortfall > 0 && n_repeating > 0)
       {
 	++n_copies;
 	int64_t excess = (n_copies + 1) * w_repeating_signed - w_remaining_signed;
 	if (excess > 0)
 	{
-	  extra_repeat_overlap = excess / (n_copies * n_repeating);
+	  extra_repeat_overlap = hb_clamp_to<hb_position_t> (excess / ((int64_t) n_copies * (int64_t) n_repeating));
 	  w_remaining = 0;
 	}
       }
@@ -605,16 +609,21 @@ apply_stch (const hb_ot_shape_plan_t *plan HB_UNUSED,
 	unsigned int added_glyphs = 0;
 	if (unlikely (hb_unsigned_mul_overflows (n_copies, n_repeating, &added_glyphs) ||
 		      hb_unsigned_add_overflows (extra_glyphs_needed, added_glyphs, &extra_glyphs_needed)))
+	{
+	  extra_glyphs_needed = UINT_MAX;
 	  break;
+	}
 	DEBUG_MSG (ARABIC, nullptr, "will add extra %u copies of repeating tiles", n_copies);
       }
       else
       {
 	buffer->unsafe_to_break (context, end);
 	hb_position_t x_offset = w_remaining / 2;
+	if (!rtl)
+	  x_offset = -x_offset;
 	for (unsigned int k = end; k > start; k--)
 	{
-	  hb_position_t width = font->get_glyph_h_advance (info[k - 1].codepoint);
+          hb_position_t width = pos[k - 1].stch_advance();
 
 	  unsigned int repeat = 1;
 	  if (info[k - 1].arabic_shaping_action() == STCH_REPEATING)
@@ -627,9 +636,9 @@ apply_stch (const hb_ot_shape_plan_t *plan HB_UNUSED,
 	  {
 	    if (rtl)
 	    {
-	      x_offset -= width;
+	      x_offset = hb_saturate_sub (x_offset, width);
 	      if (n > 0)
-		x_offset += extra_repeat_overlap;
+		x_offset = hb_saturate_add (x_offset, extra_repeat_overlap);
 	    }
 	    pos[k - 1].x_offset = x_offset;
 	    /* Append copy. */
@@ -639,9 +648,9 @@ apply_stch (const hb_ot_shape_plan_t *plan HB_UNUSED,
 
 	    if (!rtl)
 	    {
-	      x_offset += width;
+	      x_offset = hb_saturate_add (x_offset, width);
 	      if (n > 0)
-		x_offset -= extra_repeat_overlap;
+		x_offset = hb_saturate_sub (x_offset, extra_repeat_overlap);
 	    }
 	  }
 	}
@@ -677,6 +686,7 @@ postprocess_glyphs_arabic (const hb_ot_shape_plan_t *plan,
 
 /* https://www.unicode.org/reports/tr53/ */
 
+/* Unicode Modifier_Combining_Mark property (PropList.txt). */
 static const hb_codepoint_t
 modifier_combining_marks[] =
 {
@@ -694,6 +704,9 @@ modifier_combining_marks[] =
   0x08CFu, /* ARABIC LARGE ROUND DOT BELOW */
   0x08D3u, /* ARABIC SMALL LOW WAW */
   0x08F3u, /* ARABIC SMALL HIGH WAW */
+  0x10EF4u, /* ARABIC SMALL LOW NOON WITH FATHA */
+  0x10EF6u, /* ARABIC SMALL LOW NOON WITH DAMMA */
+  0x10EF9u, /* ARABIC MARK CROWN */
 };
 
 static inline bool

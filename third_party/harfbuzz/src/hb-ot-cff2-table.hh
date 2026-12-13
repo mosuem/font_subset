@@ -58,7 +58,7 @@ struct CFF2FDSelect
     return_trace (true);
   }
 
-  unsigned int get_size (unsigned int num_glyphs) const
+  size_t get_size (unsigned int num_glyphs) const
   {
     switch (format)
     {
@@ -71,9 +71,6 @@ struct CFF2FDSelect
 
   hb_codepoint_t get_fd (hb_codepoint_t glyph) const
   {
-    if (this == &Null (CFF2FDSelect))
-      return 0;
-
     switch (format)
     {
     case 0: hb_barrier (); return u.format0.get_fd (glyph);
@@ -82,8 +79,20 @@ struct CFF2FDSelect
     default:return 0;
     }
   }
+  /* Returns pair of fd and one after last glyph in range. */
+  hb_pair_t<unsigned, hb_codepoint_t> get_fd_range (hb_codepoint_t glyph) const
+  {
+    switch (format)
+    {
+    case 0: hb_barrier (); return u.format0.get_fd_range (glyph);
+    case 3: hb_barrier (); return u.format3.get_fd_range (glyph);
+    case 4: hb_barrier (); return u.format4.get_fd_range (glyph);
+    default:return {0, 1};
+    }
+  }
 
-  bool sanitize (hb_sanitize_context_t *c, unsigned int fdcount) const
+  bool sanitize (hb_sanitize_context_t *c, unsigned int fdcount,
+                 unsigned int charstring_count = HB_CODEPOINT_INVALID) const
   {
     TRACE_SANITIZE (this);
     if (unlikely (!c->check_struct (this)))
@@ -92,9 +101,9 @@ struct CFF2FDSelect
 
     switch (format)
     {
-    case 0: hb_barrier (); return_trace (u.format0.sanitize (c, fdcount));
-    case 3: hb_barrier (); return_trace (u.format3.sanitize (c, fdcount));
-    case 4: hb_barrier (); return_trace (u.format4.sanitize (c, fdcount));
+    case 0: hb_barrier (); return_trace (u.format0.sanitize (c, fdcount, charstring_count));
+    case 3: hb_barrier (); return_trace (u.format3.sanitize (c, fdcount, charstring_count));
+    case 4: hb_barrier (); return_trace (u.format4.sanitize (c, fdcount, charstring_count));
     default:return_trace (false);
     }
   }
@@ -130,7 +139,7 @@ struct CFF2ItemVariationStore
     return_trace (true);
   }
 
-  unsigned int get_size () const { return HBUINT16::static_size + size; }
+  size_t get_size () const { return HBUINT16::static_size + size; }
 
   HBUINT16	size;
   ItemVariationStore  varStore;
@@ -273,9 +282,6 @@ struct cff2_private_dict_opset_t : dict_opset_t
 {
   static void process_op (op_code_t op, cff2_priv_dict_interp_env_t& env, cff2_private_dict_values_t& dictval)
   {
-    num_dict_val_t val;
-    val.init ();
-
     switch (op) {
       case OpCode_StdHW:
       case OpCode_StdVW:
@@ -302,17 +308,18 @@ struct cff2_private_dict_opset_t : dict_opset_t
 	env.clear_args ();
 	break;
       case OpCode_blenddict:
+        /* Hint values are ignored here. Discard each group so raw operands
+         * from successive blends cannot overflow the stack. */
+        env.clear_args ();
 	break;
 
       default:
 	dict_opset_t::process_op (op, env);
-	if (!env.argStack.is_empty ()) return;
 	break;
     }
 
-    if (unlikely (env.in_error ())) return;
-
-    dictval.add_op (op, env.str_ref, val);
+    /* The operators are not recorded: only the subsetter reads them back,
+     * and it uses cff2_private_dict_opset_subset_t. */
   }
 };
 
@@ -343,6 +350,12 @@ struct cff2_private_dict_opset_subset_t : dict_opset_t
 
       case OpCode_Subrs:
 	dictval.subrsOffset = env.argStack.pop_int ();
+	env.clear_args ();
+	break;
+
+      case OpCode_vsindexdict:
+	env.process_vsindex ();
+	dictval.ivs = env.get_ivs ();
 	env.clear_args ();
 	break;
 
@@ -397,6 +410,8 @@ struct cff2
 
     accelerator_templ_t (hb_face_t *face)
     {
+      uint64_t num_priv_ops = 0;
+
       if (!face) return;
 
       topDict.init ();
@@ -428,7 +443,6 @@ struct cff2
       varStore = &StructAtOffsetOrNull<CFF2ItemVariationStore> (cff2, topDict.vstoreOffset, sc);
       charStrings = &StructAtOffsetOrNull<CFF2CharStrings> (cff2, topDict.charStringsOffset, sc);
       fdArray = &StructAtOffsetOrNull<CFF2FDArray> (cff2, topDict.FDArrayOffset, sc);
-      fdSelect = &StructAtOffsetOrNull<CFF2FDSelect> (cff2, topDict.FDSelectOffset, sc, fdArray->count);
 
       if (charStrings == &Null (CFF2CharStrings) ||
 	  globalSubrs == &Null (CFF2Subrs) ||
@@ -437,7 +451,22 @@ struct cff2
 
       num_glyphs = charStrings->count;
       if (num_glyphs != sc.get_num_glyphs ())
-        goto fail;
+      {
+        /* VARC can define glyphs beyond the CFF2 CharStrings INDEX. */
+        hb_blob_t *varc = face->reference_table (HB_TAG ('V','A','R','C'));
+        bool valid_count = num_glyphs < sc.get_num_glyphs () &&
+                           hb_blob_get_length (varc);
+        hb_blob_destroy (varc);
+        if (!valid_count) goto fail;
+      }
+
+      if (topDict.FDSelectOffset)
+      {
+	fdSelect = &StructAtOffsetOrNull<CFF2FDSelect> (cff2, topDict.FDSelectOffset, sc,
+							fdArray->count, num_glyphs);
+	if (fdSelect == &Null (CFF2FDSelect))
+	  goto fail;
+      }
 
       fdCount = fdArray->count;
       if (!privateDicts.resize (fdCount))
@@ -463,7 +492,14 @@ struct cff2
 	cff2_priv_dict_interp_env_t env2 (privDictStr);
 	dict_interpreter_t<PRIVOPSET, PRIVDICTVAL, cff2_priv_dict_interp_env_t> priv_interp (env2);
 	privateDicts[i].init ();
-	if (unlikely (!priv_interp.interpret (privateDicts[i]))) goto fail;
+	if (unlikely (!priv_interp.interpret (privateDicts[i]) || privateDicts[i].values.in_error ())) goto fail;
+
+	/* Font DICTs can share a Private DICT, so the size of the table does
+	 * not bound the operators the subset accelerator records for them. */
+	num_priv_ops += privateDicts[i].get_count ();
+	if (unlikely (num_priv_ops > hb_max (this->blob->length,
+					     (unsigned) HB_CFF_MAX_PRIVATE_DICT_OPS_MIN)))
+	  goto fail;
 
 	privateDicts[i].localSubrs = &StructAtOffsetOrNull<CFF2Subrs> (&privDictStr[0], privateDicts[i].subrsOffset, sc);
       }
@@ -510,6 +546,8 @@ struct cff2
     const CFF2ItemVariationStore	*varStore = nullptr;
     const CFF2CharStrings	*charStrings = nullptr;
     const CFF2FDArray		*fdArray = nullptr;
+    /* nullptr when the font has none; not &Null(), whose address differs
+     * in each library that shares this accelerator through the face. */
     const CFF2FDSelect		*fdSelect = nullptr;
     unsigned int		fdCount = 0;
 
@@ -531,9 +569,11 @@ struct cff2
     HB_INTERNAL bool get_extents_at (hb_font_t *font,
 				     hb_codepoint_t glyph,
 				     hb_glyph_extents_t *extents,
-				     hb_array_t<const int> coords) const;
-    HB_INTERNAL bool get_path (hb_font_t *font, hb_codepoint_t glyph, hb_draw_session_t &draw_session) const;
-    HB_INTERNAL bool get_path_at (hb_font_t *font, hb_codepoint_t glyph, hb_draw_session_t &draw_session, hb_array_t<const int> coords) const;
+				     hb_array_t<const int> coords,
+				     int64_t *budget = nullptr,
+				     bool scaled = true) const;
+    HB_INTERNAL bool get_path (hb_font_t *font, hb_codepoint_t glyph, hb_draw_session_t &draw_session, int64_t *budget = nullptr) const;
+    HB_INTERNAL bool get_path_at (hb_font_t *font, hb_codepoint_t glyph, hb_draw_session_t &draw_session, hb_array_t<const int> coords, int64_t *budget = nullptr) const;
   };
 
   struct accelerator_subset_t : accelerator_templ_t<cff2_private_dict_opset_subset_t, cff2_private_dict_values_subset_t>

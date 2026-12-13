@@ -40,12 +40,12 @@ struct AnchorFormat3
     if ((font->x_ppem || font->has_nonzero_coords) && xDeviceTable.sanitize (&c->sanitizer, this))
     {
       hb_barrier ();
-      *x += (this+xDeviceTable).get_x_delta (font, c->var_store, c->var_store_cache);
+      *x += (this+xDeviceTable).get_x_delta_f (font, c->var_store, c->var_store_cache);
     }
     if ((font->y_ppem || font->has_nonzero_coords) && yDeviceTable.sanitize (&c->sanitizer, this))
     {
       hb_barrier ();
-      *y += (this+yDeviceTable).get_y_delta (font, c->var_store, c->var_store_cache);
+      *y += (this+yDeviceTable).get_y_delta_f (font, c->var_store, c->var_store_cache);
     }
   }
 
@@ -68,7 +68,7 @@ struct AnchorFormat3
       int delta = hb_second (*new_varidx_delta);
       if (delta != 0)
       {
-        if (!c->serializer->check_assign (out->xCoordinate, xCoordinate + delta,
+        if (!c->serializer->check_assign (out->xCoordinate, (int64_t) xCoordinate + delta,
                                           HB_SERIALIZE_ERROR_INT_OVERFLOW))
           return_trace (false);
       }
@@ -85,7 +85,7 @@ struct AnchorFormat3
       int delta = hb_second (*new_varidx_delta);
       if (delta != 0)
       {
-        if (!c->serializer->check_assign (out->yCoordinate, yCoordinate + delta,
+        if (!c->serializer->check_assign (out->yCoordinate, (int64_t) yCoordinate + delta,
                                           HB_SERIALIZE_ERROR_INT_OVERFLOW))
           return_trace (false);
       }
