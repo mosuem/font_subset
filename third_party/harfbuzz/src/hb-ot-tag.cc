@@ -43,8 +43,10 @@ hb_ot_old_tag_from_script (hb_script_t script)
     case HB_SCRIPT_INVALID:		return HB_OT_TAG_DEFAULT_SCRIPT;
     case HB_SCRIPT_MATH:		return HB_OT_TAG_MATH_SCRIPT;
 
-    /* KATAKANA and HIRAGANA both map to 'kana' */
+    /* Hiragana, Katakana, and their collective ISO 15924 script all map to 'kana'. */
     case HB_SCRIPT_HIRAGANA:		return HB_TAG('k','a','n','a');
+    case HB_TAG('H','r','k','t'):
+					return HB_TAG('k','a','n','a');
 
     /* Spaces at the end are preserved, unlike ISO 15924 */
     case HB_SCRIPT_LAO:			return HB_TAG('l','a','o',' ');
@@ -350,7 +352,7 @@ hb_ot_tags_from_language (const char   *lang_str,
 
     if (first_len == 2)
     {
-      static hb_atomic_t<unsigned> last_tag_idx_2 = 0; /* Poor man's cache. */
+      static hb_atomic_t<unsigned> last_tag_idx_2 {0}; /* Poor man's cache. */
       unsigned tag_idx = last_tag_idx_2;
 
       if (likely (tag_idx < ARRAY_LENGTH (ot_languages2) &&
@@ -376,7 +378,7 @@ hb_ot_tags_from_language (const char   *lang_str,
 #ifndef HB_NO_LANGUAGE_LONG
     else if (first_len == 3)
     {
-      static hb_atomic_t<unsigned> last_tag_idx_3 = 0; /* Poor man's cache. */
+      static hb_atomic_t<unsigned> last_tag_idx_3 {0}; /* Poor man's cache. */
       unsigned tag_idx = last_tag_idx_3;
 
       if (likely (tag_idx < ARRAY_LENGTH (ot_languages3) &&
@@ -394,7 +396,7 @@ hb_ot_tags_from_language (const char   *lang_str,
 	return;
       }
 
-      static hb_atomic_t<unsigned> last_tag_idx_3_multi = 0; /* Poor man's cache. */
+      static hb_atomic_t<unsigned> last_tag_idx_3_multi {0}; /* Poor man's cache. */
       unsigned multi_tag_idx = last_tag_idx_3_multi;
 
       if (likely (multi_tag_idx < ARRAY_LENGTH (ot_languages3_multi) &&
@@ -488,14 +490,14 @@ parse_private_use_subtag (const char     *private_use_subtag,
  * hb_ot_tags_from_script_and_language:
  * @script: an #hb_script_t to convert.
  * @language: (nullable): an #hb_language_t to convert.
- * @script_count: (inout) (optional): maximum number of script tags to retrieve (IN)
- * and actual number of script tags retrieved (OUT)
- * @script_tags: (out) (optional): array of size at least @script_count to store the
- * script tag results
- * @language_count: (inout) (optional): maximum number of language tags to retrieve
- * (IN) and actual number of language tags retrieved (OUT)
- * @language_tags: (out) (optional): array of size at least @language_count to store
- * the language tag results
+ * @script_count: (inout) (optional): Input = the maximum number of script tags to return;
+ *                Output = the actual number of script tags returned (may be zero)
+ * @script_tags: (out caller-allocates) (array length=script_count) (optional): The array of script tags found.
+ *               May be `NULL` only if @script_count is `NULL` or zero.
+ * @language_count: (inout) (optional): Input = the maximum number of language tags to return;
+ *                  Output = the actual number of language tags returned (may be zero)
+ * @language_tags: (out caller-allocates) (array length=language_count) (optional): The array of language tags found.
+ *                 May be `NULL` only if @language_count is `NULL` or zero.
  *
  * Converts an #hb_script_t and an #hb_language_t to script and language tags.
  *
@@ -509,6 +511,9 @@ hb_ot_tags_from_script_and_language (hb_script_t   script,
 				     unsigned int *language_count /* IN/OUT */,
 				     hb_tag_t     *language_tags /* OUT */)
 {
+  if (script_count && !script_tags) *script_count = 0;
+  if (language_count && !language_tags) *language_count = 0;
+
   bool needs_script = true;
 
   if (language == HB_LANGUAGE_INVALID)
@@ -666,10 +671,10 @@ hb_ot_tags_to_script_and_language (hb_tag_t       script_tag,
 					 primary_script_tag,
 					 nullptr, nullptr);
     *language = hb_ot_tag_to_language (language_tag);
-    if (script_count == 0 || primary_script_tag[0] != script_tag)
+    const char *lang_str = *language ? hb_language_to_string (*language) : nullptr;
+    if (lang_str && (script_count == 0 || primary_script_tag[0] != script_tag))
     {
       unsigned char *buf;
-      const char *lang_str = hb_language_to_string (*language);
       size_t len = strlen (lang_str);
       buf = (unsigned char *) hb_malloc (len + 16);
       if (unlikely (!buf))

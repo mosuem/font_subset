@@ -38,8 +38,15 @@ HB_WASM_INTERFACE (bool_t, shape_with) (HB_WASM_EXEC_ENV
 				        ptr_d(buffer_t, buffer),
 				        ptr_d(const feature_t, features),
 				        uint32_t num_features,
-					const char *shaper)
+					ptr_d(const char, shaper))
 {
+  /* Validate the guest-provided shaper string pointer before dereferencing it;
+   * validate_app_str_addr() also ensures it is NUL-terminated within bounds. */
+  const char *shaper = (const char *) (validate_app_str_addr (shaperptr) ?
+				       addr_app_to_native (shaperptr) : nullptr);
+  if (unlikely (!shaper))
+    return false;
+
   if (unlikely (0 == strcmp (shaper, "wasm")))
     return false;
 
@@ -47,6 +54,10 @@ HB_WASM_INTERFACE (bool_t, shape_with) (HB_WASM_EXEC_ENV
   HB_REF2OBJ (buffer);
 
   /* Pre-conditions that make hb_shape_full() crash should be checked here. */
+
+  /* A bad handle resolves to the empty buffer, which is not ours to write. */
+  if (unlikely (hb_object_is_immutable (buffer)))
+    return false;
 
   if (unlikely (!buffer->ensure_unicode ()))
     return false;
@@ -58,12 +69,78 @@ HB_WASM_INTERFACE (bool_t, shape_with) (HB_WASM_EXEC_ENV
   if (unlikely (!features && num_features))
     return false;
 
+  /* Shaping takes time by the item.  A call that shapes leaves glyphs
+   * in the buffer, which the check above turns away the next time. */
+  if (unlikely (!HB_WASM_CHARGE (4096 + (uint64_t) buffer->len * 4096)))
+    return false;
+
   const char * shaper_list[] = {shaper, nullptr};
   return hb_shape_full (font, buffer,
 			(hb_feature_t *) features, num_features,
 			shaper_list);
 }
 
+HB_WASM_API (bool_t, feature_copy_contents) (HB_WASM_EXEC_ENV
+					       ptr_d(const feature_t, features),
+					       uint32_t num_features,
+					       ptr_d(features_t, output))
+{
+  HB_PTR_PARAM (features_t, output);
+  if (unlikely (!output))
+    return false;
+
+  unsigned bytes;
+  if (unlikely (hb_unsigned_mul_overflows (num_features, sizeof (feature_t), &bytes)))
+    return false;
+
+  if (unlikely (!HB_WASM_CHARGE (HB_WASM_COST_BYTES (bytes))))
+    return false;
+
+  if (!num_features)
+  {
+    output->length = 0;
+    output->features = nullref;
+    return true;
+  }
+
+  if (unlikely (!HB_ARRAY_APP2NATIVE (const feature_t, featuresptr, num_features)))
+    return false;
+
+  uint32_t dstref = HB_MODULE_MALLOC (bytes);
+  if (unlikely (!dstref))
+    return false;
+
+  /* The allocation may have moved the module's memory.  Take every
+   * pointer into it now. */
+  HB_PTR_PARAM_AGAIN (features_t, output);
+  const feature_t *features = HB_ARRAY_APP2NATIVE (const feature_t, featuresptr, num_features);
+  feature_t *dst = HB_ARRAY_APP2NATIVE (feature_t, dstref, num_features);
+  if (unlikely (!output || !features || !dst))
+  {
+    HB_MODULE_FREE (dstref);
+    return false;
+  }
+
+  hb_memcpy (dst, features, bytes);
+  output->length = num_features;
+  output->features = dstref;
+  return true;
+}
+
+HB_WASM_API (void, features_free) (HB_WASM_EXEC_ENV
+				    ptr_d(features_t, features))
+{
+  HB_PTR_PARAM (features_t, features);
+  if (unlikely (!features || !HB_WASM_CHARGE (0)))
+    return;
+
+  uint32_t ref = features->features;
+  features->features = nullref;
+  features->length = 0;
+
+  /* Last: the features are not ours to write after this. */
+  HB_MODULE_FREE (ref);
+}
 
 }}
 

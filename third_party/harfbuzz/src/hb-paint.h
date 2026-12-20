@@ -30,6 +30,7 @@
 #define HB_PAINT_H
 
 #include "hb-common.h"
+#include "hb-draw.h"
 
 HB_BEGIN_DECLS
 
@@ -62,6 +63,118 @@ HB_BEGIN_DECLS
  **/
 typedef struct hb_paint_funcs_t hb_paint_funcs_t;
 
+/**
+ * hb_paint_set_budget_func_t:
+ * @funcs: paint functions object
+ * @paint_data: The data accompanying the paint functions
+ * @budget: the new work-budget policy
+ * @user_data: User data pointer passed to hb_paint_funcs_set_set_budget_func()
+ *
+ * Sets the work-budget policy and recharges the live work budget. @budget is
+ * #HB_BUDGET_DEFAULT, #HB_BUDGET_UNLIMITED, or a non-negative concrete value.
+ *
+ * Return value: `true` if the budget was set, `false` if unsupported
+ *
+ * Since: 14.5.0
+ **/
+typedef hb_bool_t (*hb_paint_set_budget_func_t) (hb_paint_funcs_t *funcs,
+						  void *paint_data,
+						  int64_t budget,
+						  void *user_data);
+
+/**
+ * hb_paint_get_budget_func_t:
+ * @funcs: paint functions object
+ * @paint_data: The data accompanying the paint functions
+ * @user_data: User data pointer passed to hb_paint_funcs_set_get_budget_func()
+ *
+ * Fetches the configured work-budget policy.
+ *
+ * Return value: the configured work-budget policy
+ *
+ * Since: 14.5.0
+ **/
+typedef int64_t (*hb_paint_get_budget_func_t) (hb_paint_funcs_t *funcs,
+					       void *paint_data,
+					       void *user_data);
+
+/**
+ * hb_paint_get_budget_remaining_func_t:
+ * @funcs: paint functions object
+ * @paint_data: The data accompanying the paint functions
+ * @user_data: User data pointer passed to
+ *   hb_paint_funcs_set_get_budget_remaining_func()
+ *
+ * Fetches the address of the live work budget. The returned address must stay
+ * valid while @paint_data is used with @funcs. The live value must be concrete;
+ * it must not contain #HB_BUDGET_DEFAULT.
+ *
+ * Return value: (nullable) (transfer none): the live work budget, or `NULL` if
+ *   live budget accounting is unsupported
+ *
+ * Since: 14.5.0
+ **/
+typedef int64_t *(*hb_paint_get_budget_remaining_func_t) (hb_paint_funcs_t *funcs,
+							  void *paint_data,
+							  void *user_data);
+
+/**
+ * hb_paint_funcs_set_set_budget_func:
+ * @funcs: paint functions object
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): budget setter
+ * @user_data: Data to pass to @func
+ * @destroy: (nullable): callback to destroy @user_data
+ *
+ * Sets the budget setter callback.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
+ *
+ * Since: 14.5.0
+ **/
+HB_EXTERN void
+hb_paint_funcs_set_set_budget_func (hb_paint_funcs_t         *funcs,
+				    hb_paint_set_budget_func_t  func,
+				    void *user_data, hb_destroy_func_t destroy);
+
+/**
+ * hb_paint_funcs_set_get_budget_func:
+ * @funcs: paint functions object
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): budget getter
+ * @user_data: Data to pass to @func
+ * @destroy: (nullable): callback to destroy @user_data
+ *
+ * Sets the budget-policy getter callback.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
+ *
+ * Since: 14.5.0
+ **/
+HB_EXTERN void
+hb_paint_funcs_set_get_budget_func (hb_paint_funcs_t         *funcs,
+				    hb_paint_get_budget_func_t  func,
+				    void *user_data, hb_destroy_func_t destroy);
+
+/**
+ * hb_paint_funcs_set_get_budget_remaining_func:
+ * @funcs: paint functions object
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): live-budget getter
+ * @user_data: Data to pass to @func
+ * @destroy: (nullable): callback to destroy @user_data
+ *
+ * Sets the live-budget getter callback.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
+ *
+ * Since: 14.5.0
+ **/
+HB_EXTERN void
+hb_paint_funcs_set_get_budget_remaining_func (hb_paint_funcs_t                   *funcs,
+					      hb_paint_get_budget_remaining_func_t  func,
+					      void *user_data, hb_destroy_func_t destroy);
+
 HB_EXTERN hb_paint_funcs_t *
 hb_paint_funcs_create (void);
 
@@ -91,6 +204,16 @@ hb_paint_funcs_make_immutable (hb_paint_funcs_t *funcs);
 
 HB_EXTERN hb_bool_t
 hb_paint_funcs_is_immutable (hb_paint_funcs_t *funcs);
+
+HB_EXTERN hb_bool_t
+hb_paint_set_budget (hb_paint_funcs_t *funcs, void *paint_data,
+		     int64_t budget);
+
+HB_EXTERN int64_t
+hb_paint_get_budget (hb_paint_funcs_t *funcs, void *paint_data);
+
+HB_EXTERN int64_t
+hb_paint_get_budget_remaining (hb_paint_funcs_t *funcs, void *paint_data);
 
 /**
  * hb_paint_push_transform_func_t:
@@ -146,6 +269,18 @@ typedef void (*hb_paint_pop_transform_func_t) (hb_paint_funcs_t *funcs,
  *
  * A virtual method for the #hb_paint_funcs_t to render a color glyph by glyph index.
  *
+ * It is called for a color glyph that another color glyph refers to, so
+ * that a client that caches rendered glyphs can supply this one from its
+ * cache.  Returning `false` leaves the glyph to HarfBuzz, which paints it
+ * as part of the walk in progress.
+ *
+ * A callback that paints the glyph by calling hb_font_paint_glyph()
+ * starts a new walk that knows nothing of the one in progress: the cycle
+ * detection of HarfBuzz, and its limits on depth and size, apply to each
+ * walk on its own.  Color glyphs can refer to each other, so such a
+ * callback must guard against cycles and limit how deeply it nests.
+ * Without that, a font can make it recurse until the stack overflows.
+ *
  * Return value: `true` if the glyph was painted, `false` otherwise.
  *
  * Since: 8.2.0
@@ -155,6 +290,31 @@ typedef hb_bool_t (*hb_paint_color_glyph_func_t) (hb_paint_funcs_t *funcs,
                                                   hb_codepoint_t glyph,
                                                   hb_font_t *font,
                                                   void *user_data);
+
+/**
+ * hb_paint_fill_glyph_func_t:
+ * @funcs: paint functions object
+ * @paint_data: The data accompanying the paint functions in hb_font_paint_glyph()
+ * @glyph: the glyph ID
+ * @font: the font
+ * @is_foreground: whether the color is the foreground
+ * @color: The color to use, unpremultiplied
+ * @user_data: User data pointer passed to hb_paint_funcs_set_fill_glyph_func()
+ *
+ * A virtual method for the #hb_paint_funcs_t to fill a glyph's shape with
+ * a solid color. If not implemented, a sequence of "push-clip-glyph",
+ * "color", "pop-clip" paint operations, in that order, will be emitted
+ * instead.
+ *
+ * Since: 14.3.0
+ */
+typedef void (*hb_paint_fill_glyph_func_t) (hb_paint_funcs_t *funcs,
+                                            void *paint_data,
+                                            hb_codepoint_t glyph,
+                                            hb_font_t *font,
+                                            hb_bool_t is_foreground,
+                                            hb_color_t color,
+                                            void *user_data);
 
 /**
  * hb_paint_push_clip_glyph_func_t:
@@ -213,14 +373,62 @@ typedef void (*hb_paint_push_clip_rectangle_func_t) (hb_paint_funcs_t *funcs,
                                                      void *user_data);
 
 /**
+ * hb_paint_push_clip_path_start_func_t:
+ * @funcs: paint functions object
+ * @paint_data: The data accompanying the paint functions in hb_font_paint_glyph()
+ * @draw_data: (out): location to store the draw data the caller should
+ *   pass alongside the returned draw funcs.
+ * @user_data: User data pointer passed to hb_paint_funcs_set_push_clip_path_start_func()
+ *
+ * A virtual method for the #hb_paint_funcs_t to begin clipping
+ * to an arbitrary path.  The backend returns an
+ * #hb_draw_funcs_t it owns (the caller must not free it)
+ * that the caller feeds the clip outline to via hb_draw_*()
+ * calls, plus a @draw_data value to pass alongside those
+ * calls.  Both are only valid until the matching
+ * #hb_paint_push_clip_path_end_func_t call; no other paint
+ * calls should be made in between.  The clip remains
+ * in effect until a later #hb_paint_pop_clip_func_t call.
+ *
+ * Return value: (transfer none): draw funcs that accumulate
+ *   the clip path, or `NULL` if arbitrary-path clipping is not
+ *   supported.
+ *
+ * Since: 14.2.0
+ */
+typedef hb_draw_funcs_t * (*hb_paint_push_clip_path_start_func_t) (hb_paint_funcs_t *funcs,
+                                                                   void             *paint_data,
+                                                                   void            **draw_data,
+                                                                   void             *user_data);
+
+/**
+ * hb_paint_push_clip_path_end_func_t:
+ * @funcs: paint functions object
+ * @paint_data: The data accompanying the paint functions in hb_font_paint_glyph()
+ * @user_data: User data pointer passed to hb_paint_funcs_set_push_clip_path_end_func()
+ *
+ * A virtual method for the #hb_paint_funcs_t to close the
+ * clip path started by the #hb_paint_push_clip_path_start_func_t
+ * vfunc.  The emitted path is now active as a clip; subsequent
+ * paint ops are masked by it until a matching
+ * #hb_paint_pop_clip_func_t call.
+ *
+ * Since: 14.2.0
+ */
+typedef void (*hb_paint_push_clip_path_end_func_t) (hb_paint_funcs_t *funcs,
+                                                    void             *paint_data,
+                                                    void             *user_data);
+
+/**
  * hb_paint_pop_clip_func_t:
  * @funcs: paint functions object
  * @paint_data: The data accompanying the paint functions in hb_font_paint_glyph()
  * @user_data: User data pointer passed to hb_paint_funcs_set_pop_clip_func()
  *
  * A virtual method for the #hb_paint_funcs_t to undo
- * the effect of a prior call to the #hb_paint_funcs_push_clip_glyph_func_t
- * or #hb_paint_funcs_push_clip_rectangle_func_t vfuncs.
+ * the effect of a prior call to the #hb_paint_funcs_push_clip_glyph_func_t,
+ * #hb_paint_funcs_push_clip_rectangle_func_t, or
+ * #hb_paint_funcs_push_clip_path_end_func_t vfuncs.
  *
  * Since: 7.0.0
  */
@@ -238,6 +446,23 @@ typedef void (*hb_paint_pop_clip_func_t) (hb_paint_funcs_t *funcs,
  *
  * A virtual method for the #hb_paint_funcs_t to paint a
  * color everywhere within the current clip.
+ *
+ * When @is_foreground is true, this color originates from the
+ * foreground-color sentinel in the font's color data.  The
+ * @color parameter still carries a fully resolved RGBA value
+ * (with any paint-tree alpha already applied), so backends
+ * that do not need to distinguish the foreground can simply
+ * use @color directly.
+ *
+ * Backends that defer foreground resolution (e.g. to honor a
+ * CSS `currentColor` or a runtime uniform) should substitute
+ * their own foreground RGB when @is_foreground is true, but
+ * must combine the alpha from @color with their foreground
+ * alpha, since it encodes additional modulation from the
+ * paint tree.  For this mode to work correctly, the caller
+ * should pass a fully-opaque foreground color to
+ * hb_font_paint_glyph(), so that the alpha in @color
+ * reflects only the paint-tree contribution.
  *
  * Since: 7.0.0
  */
@@ -322,6 +547,9 @@ typedef hb_bool_t (*hb_paint_image_func_t) (hb_paint_funcs_t *funcs,
  * Color lines typically have offsets ranging between 0 and 1,
  * but that is not required.
  *
+ * The @is_foreground and @color fields have the same semantics
+ * as in #hb_paint_color_func_t.
+ *
  * Note: despite @color being unpremultiplied here, interpolation in
  * gradients shall happen in premultiplied space. See the OpenType spec
  * [COLR](https://learn.microsoft.com/en-us/typography/opentype/spec/colr)
@@ -368,12 +596,18 @@ typedef struct hb_color_line_t hb_color_line_t;
  * @color_line: a #hb_color_line_t object
  * @color_line_data: the data accompanying @color_line
  * @start: the index of the first color stop to return
- * @count: (inout) (optional): Input = the maximum number of feature tags to return;
- *     Output = the actual number of feature tags returned (may be zero)
- * @color_stops: (out) (array length=count) (optional): Array of #hb_color_stop_t to populate
+ * @count: (inout) (optional): Input = the maximum number of color stops to return;
+ *     Output = the actual number of color stops returned (may be zero)
+ * @color_stops: (out caller-allocates) (array length=count) (optional): Array of #hb_color_stop_t to populate.
+ *     `NULL` only if @count is `NULL` or zero.
  * @user_data: the data accompanying this method
  *
  * A virtual method for the #hb_color_line_t to fetch color stops.
+ *
+ * hb_color_line_get_color_stops() hands on the arguments it was called with,
+ * after setting the count to zero if @color_stops is `NULL`.  So the method is
+ * handed a `NULL` @color_stops only with a `NULL` or zero @count.  If @count is
+ * `NULL`, it writes nothing and only returns the total.
  *
  * Return value: the total number of color stops in @color_line
  *
@@ -661,6 +895,28 @@ typedef void (*hb_paint_push_group_func_t) (hb_paint_funcs_t *funcs,
                                             void *user_data);
 
 /**
+ * hb_paint_push_group_for_func_t:
+ * @funcs: paint functions object
+ * @paint_data: The data accompanying the paint functions in hb_font_paint_glyph()
+ * @mode: the compositing mode that will be used when the group is popped
+ * @user_data: User data pointer passed to hb_paint_funcs_set_push_group_for_func()
+ *
+ * A virtual method for the #hb_paint_funcs_t to use
+ * an intermediate surface for subsequent paint calls,
+ * with the compositing mode known in advance.
+ *
+ * This is like #hb_paint_push_group_func_t, but the
+ * compositing mode is provided at push time. By default
+ * this calls #hb_paint_push_group_func_t.
+ *
+ * Since: 14.2.0
+ */
+typedef void (*hb_paint_push_group_for_func_t) (hb_paint_funcs_t *funcs,
+                                                void *paint_data,
+                                                hb_paint_composite_mode_t mode,
+                                                void *user_data);
+
+/**
  * hb_paint_pop_group_func_t:
  * @funcs: paint functions object
  * @paint_data: The data accompanying the paint functions in hb_font_paint_glyph()
@@ -715,11 +971,14 @@ typedef hb_bool_t (*hb_paint_custom_palette_color_func_t) (hb_paint_funcs_t *fun
 /**
  * hb_paint_funcs_set_push_transform_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The push-transform callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The push-transform callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the push-transform callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -732,11 +991,14 @@ hb_paint_funcs_set_push_transform_func (hb_paint_funcs_t               *funcs,
 /**
  * hb_paint_funcs_set_pop_transform_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The pop-transform callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The pop-transform callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the pop-transform callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -749,11 +1011,18 @@ hb_paint_funcs_set_pop_transform_func (hb_paint_funcs_t              *funcs,
 /**
  * hb_paint_funcs_set_color_glyph_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The color-glyph callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The color-glyph callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the color-glyph callback on the paint functions struct.
+ *
+ * A callback that paints by calling hb_font_paint_glyph() is responsible
+ * for guarding against cycles and for limiting how deeply it nests; see
+ * #hb_paint_color_glyph_func_t.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 8.2.0
  */
@@ -764,13 +1033,36 @@ hb_paint_funcs_set_color_glyph_func (hb_paint_funcs_t                *funcs,
 				     hb_destroy_func_t                destroy);
 
 /**
+ * hb_paint_funcs_set_fill_glyph_func:
+ * @funcs: A paint functions struct
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The fill-glyph callback
+ * @user_data: Data to pass to @func
+ * @destroy: (nullable): Function to call when @user_data is no longer needed
+ *
+ * Sets the fill-glyph callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
+ *
+ * Since: 14.3.0
+ */
+HB_EXTERN void
+hb_paint_funcs_set_fill_glyph_func (hb_paint_funcs_t           *funcs,
+                                    hb_paint_fill_glyph_func_t  func,
+                                    void                       *user_data,
+                                    hb_destroy_func_t           destroy);
+
+/**
  * hb_paint_funcs_set_push_clip_glyph_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The push-clip-glyph callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The push-clip-glyph callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the push-clip-glyph callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -783,11 +1075,14 @@ hb_paint_funcs_set_push_clip_glyph_func (hb_paint_funcs_t                *funcs,
 /**
  * hb_paint_funcs_set_push_clip_rectangle_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The push-clip-rectangle callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The push-clip-rectangle callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the push-clip-rect callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -798,13 +1093,56 @@ hb_paint_funcs_set_push_clip_rectangle_func (hb_paint_funcs_t                   
                                              hb_destroy_func_t                    destroy);
 
 /**
+ * hb_paint_funcs_set_push_clip_path_start_func:
+ * @funcs: A paint functions struct
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The push-clip-path-start callback
+ * @user_data: Data to pass to @func
+ * @destroy: (nullable): Function to call when @user_data is no longer needed
+ *
+ * Sets the push-clip-path-start callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
+ *
+ * Since: 14.2.0
+ */
+HB_EXTERN void
+hb_paint_funcs_set_push_clip_path_start_func (hb_paint_funcs_t                     *funcs,
+                                              hb_paint_push_clip_path_start_func_t  func,
+                                              void                                 *user_data,
+                                              hb_destroy_func_t                     destroy);
+
+/**
+ * hb_paint_funcs_set_push_clip_path_end_func:
+ * @funcs: A paint functions struct
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The push-clip-path-end callback
+ * @user_data: Data to pass to @func
+ * @destroy: (nullable): Function to call when @user_data is no longer needed
+ *
+ * Sets the push-clip-path-end callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
+ *
+ * Since: 14.2.0
+ */
+HB_EXTERN void
+hb_paint_funcs_set_push_clip_path_end_func (hb_paint_funcs_t                   *funcs,
+                                            hb_paint_push_clip_path_end_func_t  func,
+                                            void                               *user_data,
+                                            hb_destroy_func_t                   destroy);
+
+/**
  * hb_paint_funcs_set_pop_clip_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The pop-clip callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The pop-clip callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the pop-clip callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -817,11 +1155,14 @@ hb_paint_funcs_set_pop_clip_func (hb_paint_funcs_t         *funcs,
 /**
  * hb_paint_funcs_set_color_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The paint-color callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The paint-color callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the paint-color callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -834,11 +1175,14 @@ hb_paint_funcs_set_color_func (hb_paint_funcs_t      *funcs,
 /**
  * hb_paint_funcs_set_image_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The paint-image callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The paint-image callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the paint-image callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -851,11 +1195,14 @@ hb_paint_funcs_set_image_func (hb_paint_funcs_t      *funcs,
 /**
  * hb_paint_funcs_set_linear_gradient_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The linear-gradient callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The linear-gradient callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the linear-gradient callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -868,11 +1215,14 @@ hb_paint_funcs_set_linear_gradient_func (hb_paint_funcs_t                *funcs,
 /**
  * hb_paint_funcs_set_radial_gradient_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The radial-gradient callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The radial-gradient callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the radial-gradient callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -885,11 +1235,14 @@ hb_paint_funcs_set_radial_gradient_func (hb_paint_funcs_t                *funcs,
 /**
  * hb_paint_funcs_set_sweep_gradient_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The sweep-gradient callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The sweep-gradient callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the sweep-gradient callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -902,11 +1255,14 @@ hb_paint_funcs_set_sweep_gradient_func (hb_paint_funcs_t               *funcs,
 /**
  * hb_paint_funcs_set_push_group_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The push-group callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The push-group callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the push-group callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -917,13 +1273,36 @@ hb_paint_funcs_set_push_group_func (hb_paint_funcs_t           *funcs,
                                     hb_destroy_func_t           destroy);
 
 /**
+ * hb_paint_funcs_set_push_group_for_func:
+ * @funcs: A paint functions struct
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The push-group-for callback
+ * @user_data: Data to pass to @func
+ * @destroy: (nullable): Function to call when @user_data is no longer needed
+ *
+ * Sets the push-group-for callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
+ *
+ * Since: 14.2.0
+ */
+HB_EXTERN void
+hb_paint_funcs_set_push_group_for_func (hb_paint_funcs_t               *funcs,
+                                        hb_paint_push_group_for_func_t  func,
+                                        void                           *user_data,
+                                        hb_destroy_func_t               destroy);
+
+/**
  * hb_paint_funcs_set_pop_group_func:
  * @funcs: A paint functions struct
- * @func: (closure user_data) (destroy destroy) (scope notified): The pop-group callback
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): The pop-group callback
  * @user_data: Data to pass to @func
  * @destroy: (nullable): Function to call when @user_data is no longer needed
  *
  * Sets the pop-group callback on the paint functions struct.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -936,11 +1315,14 @@ hb_paint_funcs_set_pop_group_func (hb_paint_funcs_t          *funcs,
 /**
  * hb_paint_funcs_set_custom_palette_color_func:
  * @funcs: a paint functions struct.
- * @func: (closure user_data) (destroy destroy) (scope notified): custom-palette-color callback.
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): custom-palette-color callback.
  * @user_data: data to pass to @func.
  * @destroy: (nullable): function to call when @user_data is no longer needed.
  *
  * Sets the custom-palette-color callback on @funcs.
+ *
+ * If @func is `NULL`, the default implementation is restored.
+ * @destroy is then called on @user_data right away.
  *
  * Since: 7.0.0
  */
@@ -976,6 +1358,13 @@ hb_paint_color_glyph (hb_paint_funcs_t *funcs, void *paint_data,
                       hb_font_t *font);
 
 HB_EXTERN void
+hb_paint_fill_glyph (hb_paint_funcs_t *funcs, void *paint_data,
+                     hb_codepoint_t glyph,
+                     hb_font_t *font,
+                     hb_bool_t is_foreground,
+                     hb_color_t color);
+
+HB_EXTERN void
 hb_paint_push_clip_glyph (hb_paint_funcs_t *funcs, void *paint_data,
                           hb_codepoint_t glyph,
                           hb_font_t *font);
@@ -984,6 +1373,15 @@ HB_EXTERN void
 hb_paint_push_clip_rectangle (hb_paint_funcs_t *funcs, void *paint_data,
                               float xmin, float ymin,
                               float xmax, float ymax);
+
+HB_EXTERN hb_draw_funcs_t *
+hb_paint_push_clip_path_start (hb_paint_funcs_t  *funcs,
+                               void              *paint_data,
+                               void             **draw_data);
+
+HB_EXTERN void
+hb_paint_push_clip_path_end (hb_paint_funcs_t *funcs,
+                             void             *paint_data);
 
 HB_EXTERN void
 hb_paint_pop_clip (hb_paint_funcs_t *funcs, void *paint_data);
@@ -1027,6 +1425,10 @@ HB_EXTERN void
 hb_paint_push_group (hb_paint_funcs_t *funcs, void *paint_data);
 
 HB_EXTERN void
+hb_paint_push_group_for (hb_paint_funcs_t *funcs, void *paint_data,
+                         hb_paint_composite_mode_t mode);
+
+HB_EXTERN void
 hb_paint_pop_group (hb_paint_funcs_t *funcs, void *paint_data,
                     hb_paint_composite_mode_t mode);
 
@@ -1034,6 +1436,58 @@ HB_EXTERN hb_bool_t
 hb_paint_custom_palette_color (hb_paint_funcs_t *funcs, void *paint_data,
                                unsigned int color_index,
                                hb_color_t *color);
+
+
+/*
+ * Gradient helpers for paint backends.
+ *
+ * These are small, self-contained utilities that every COLRv1
+ * renderer ends up reinventing.  Exposed here so third-party
+ * paint backends can consume a single canonical implementation
+ * instead of forking one per project.
+ */
+
+HB_EXTERN void
+hb_paint_reduce_linear_anchors (float x0, float y0,
+                                float x1, float y1,
+                                float x2, float y2,
+                                float *xx0, float *yy0,
+                                float *xx1, float *yy1);
+
+HB_EXTERN void
+hb_paint_normalize_color_line (hb_color_stop_t *stops,
+                               unsigned int     len,
+                               float           *min,
+                               float           *max);
+
+/**
+ * hb_paint_sweep_gradient_tile_func_t:
+ * @a0: segment start angle, in radians.
+ * @c0: segment start color.
+ * @a1: segment end angle, in radians.
+ * @c1: segment end color.
+ * @user_data: user data passed to hb_paint_sweep_gradient_tiles().
+ *
+ * Callback invoked once per (a0, a1) sector of a sweep
+ * gradient tiling.  See hb_paint_sweep_gradient_tiles().
+ *
+ * Since: 14.2.0
+ **/
+typedef void (*hb_paint_sweep_gradient_tile_func_t) (float       a0,
+                                                     hb_color_t  c0,
+                                                     float       a1,
+                                                     hb_color_t  c1,
+                                                     void       *user_data);
+
+HB_EXTERN void
+hb_paint_sweep_gradient_tiles (hb_color_stop_t                     *stops,
+                               unsigned int                         n_stops,
+                               hb_paint_extend_t                    extend,
+                               float                                start_angle,
+                               float                                end_angle,
+                               hb_paint_sweep_gradient_tile_func_t  emit_patch,
+                               void                                *user_data);
+
 
 HB_END_DECLS
 

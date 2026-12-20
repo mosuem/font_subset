@@ -30,6 +30,7 @@
 
 #include "hb-decycler.hh"
 #include "hb-open-type.hh"
+#include "hb-ot-dual.hh"
 #include "hb-ot-var-common.hh"
 
 /*
@@ -75,6 +76,9 @@ struct glyph_variations_t
 
   hb_alloc_pool_t pool;
 
+  /* Remaining tuple work and storage across this table. */
+  int64_t budget = 0;
+
   public:
   unsigned compiled_shared_tuples_count () const
   { return shared_tuples_count; }
@@ -91,10 +95,14 @@ struct glyph_variations_t
   bool create_from_glyphs_var_data (unsigned axis_count,
                                     const hb_array_t<const F2DOT14> shared_tuples,
                                     const hb_subset_plan_t *plan,
-                                    const hb_hashmap_t<hb_codepoint_t, hb_bytes_t>& new_gid_var_data_map)
+                                    const hb_hashmap_t<hb_codepoint_t, hb_bytes_t>& new_gid_var_data_map,
+                                    unsigned table_length)
   {
     if (unlikely (!glyph_variations.alloc_exact (plan->new_to_old_gid_list.length)))
       return false;
+
+    budget = hb_max ((int64_t) table_length * HB_BUDGET_SUBSET_TUPLE_POINTS_FACTOR,
+                     HB_BUDGET_SUBSET_TUPLE_POINTS_MIN);
 
     auto it = hb_iter (plan->new_to_old_gid_list);
     for (auto &_ : it)
@@ -131,7 +139,8 @@ struct glyph_variations_t
                                           shared_indices, shared_tuples,
                                           tuple_vars, /* OUT */
 					  &pool,
-                                          is_composite_glyph))
+                                          is_composite_glyph,
+                                          &budget))
         return false;
       glyph_variations.push (std::move (tuple_vars));
     }
@@ -150,7 +159,19 @@ struct glyph_variations_t
       contour_point_vector_t *all_points;
       if (!plan->new_gid_contour_points_map.has (new_gid, &all_points))
         return false;
-      if (!glyph_variations[i].instantiate (plan->axes_location, plan->axes_triple_distances, scratch, &pool, all_points, iup_optimize))
+      /* IUP adds rebased constant deltas to the contour coordinates. Keep
+       * the plan's original points intact across serialization retries. */
+      contour_point_vector_t points;
+      if (iup_optimize)
+      {
+        points = *all_points;
+        if (unlikely (points.in_error ())) return false;
+        all_points = &points;
+      }
+      /* avar2 partial instancing: cull unreachable tuples. */
+      if (plan->has_avar2 && plan->avar2_reachable_ranges.get_population ())
+	glyph_variations[i].cull_unreachable (plan->avar2_reachable_ranges);
+      if (!glyph_variations[i].instantiate (plan->axes_location, plan->axes_triple_distances, scratch, &pool, all_points, iup_optimize, &budget))
         return false;
     }
     return true;
@@ -184,6 +205,11 @@ struct glyph_variations_t
     {
       for (tuple_delta_t& var : vars.tuple_vars)
       {
+        /* Walk the original axes, then retain up to three F2DOT14
+         * coordinates per surviving axis in both arrays and headers. */
+        if (unlikely (!hb_budget_spend (budget, HB_BUDGET_1, axes_old_index_tag_map.get_population ()) ||
+                      !hb_budget_spend (budget, 6 * F2DOT14::static_size, axes_index_map.get_population ())))
+          return false;
         if (!var.compile_coords (axes_index_map, axes_old_index_tag_map, &pool))
           return false;
         unsigned *count;
@@ -301,12 +327,14 @@ struct glyph_variations_t
   }
 };
 
-template <typename GidOffsetType, unsigned TableTag>
+template <typename T, typename Types>
 struct gvar_GVAR
 {
-  static constexpr hb_tag_t tableTag = TableTag;
+  using GlyphCountType = typename Types::HBUINT;
 
-  using GlyphVariationData = TupleVariationData<GidOffsetType>;
+  using GlyphVariationData = TupleVariationData<GlyphCountType>;
+  static constexpr unsigned glyph_count_max ()
+  { return (1u << (8 * GlyphCountType::static_size)) - 1; }
 
   bool has_data () const { return version.to_int () != 0; }
 
@@ -327,7 +355,7 @@ struct gvar_GVAR
   { return sanitize_shallow (c); }
 
   bool decompile_glyph_variations (hb_subset_context_t *c,
-                                   glyph_variations_t<GidOffsetType>& glyph_vars /* OUT */) const
+                                   glyph_variations_t<GlyphCountType>& glyph_vars /* OUT */) const
   {
     hb_hashmap_t<hb_codepoint_t, hb_bytes_t> new_gid_var_data_map;
     auto it = hb_iter (c->plan->new_to_old_gid_list);
@@ -348,13 +376,14 @@ struct gvar_GVAR
     if (new_gid_var_data_map.in_error ()) return false;
 
     hb_array_t<const F2DOT14> shared_tuples = (this+sharedTuples).as_array ((unsigned) sharedTupleCount * (unsigned) axisCount);
-    return glyph_vars.create_from_glyphs_var_data (axisCount, shared_tuples, c->plan, new_gid_var_data_map);
+    return glyph_vars.create_from_glyphs_var_data (axisCount, shared_tuples, c->plan, new_gid_var_data_map,
+                                                   c->source_blob->length);
   }
 
   template<typename Iterator,
            hb_requires (hb_is_iterator (Iterator))>
   bool serialize (hb_serialize_context_t *c,
-                  const glyph_variations_t<GidOffsetType>& glyph_vars,
+                  const glyph_variations_t<GlyphCountType>& glyph_vars,
                   Iterator it,
                   unsigned axis_count,
                   unsigned num_glyphs,
@@ -367,7 +396,7 @@ struct gvar_GVAR
     out->version.major = 1;
     out->version.minor = 0;
     out->axisCount = axis_count;
-    out->glyphCountX = hb_min (0xFFFFu, num_glyphs);
+    out->glyphCountX = hb_min (glyph_count_max (), num_glyphs);
 
     unsigned glyph_var_data_size = glyph_vars.compiled_byte_size ();
     /* According to the spec: If the short format (Offset16) is used for offsets,
@@ -376,7 +405,8 @@ struct gvar_GVAR
     bool long_offset = glyph_var_data_size > 0x1FFFEu || force_long_offsets;
     out->flags = long_offset ? 1 : 0;
 
-    HBUINT8 *glyph_var_data_offsets = c->allocate_size<HBUINT8> ((long_offset ? 4 : 2) * (num_glyphs + 1), false);
+    unsigned glyph_var_data_offsets_size = (long_offset ? 4 : 2) * (num_glyphs + 1);
+    HBUINT8 *glyph_var_data_offsets = c->allocate_size<HBUINT8> (glyph_var_data_offsets_size, false);
     if (!glyph_var_data_offsets) return_trace (false);
 
     /* shared tuples */
@@ -384,7 +414,7 @@ struct gvar_GVAR
     out->sharedTupleCount = shared_tuple_count;
 
     if (!shared_tuple_count)
-      out->sharedTuples = 0;
+      out->sharedTuples = (char *) glyph_var_data_offsets + glyph_var_data_offsets_size - (char *) out;
     else
     {
       hb_array_t<const F2DOT14> shared_tuples = glyph_vars.compiled_shared_tuples.as_array ().copy (c);
@@ -403,7 +433,7 @@ struct gvar_GVAR
   bool instantiate (hb_subset_context_t *c) const
   {
     TRACE_SUBSET (this);
-    glyph_variations_t<GidOffsetType> glyph_vars;
+    glyph_variations_t<GlyphCountType> glyph_vars;
     if (!decompile_glyph_variations (c, glyph_vars))
       return_trace (false);
 
@@ -442,24 +472,70 @@ struct gvar_GVAR
     out->sharedTupleCount = sharedTupleCount;
 
     unsigned int num_glyphs = c->plan->num_output_glyphs ();
-    out->glyphCountX = hb_min (0xFFFFu, num_glyphs);
+    out->glyphCountX = hb_min (glyph_count_max (), num_glyphs);
+
+    /* avar2 partial instancing: cull tuple variations whose region falls
+     * outside the reachable old-space final-coord ranges. Rewritten glyph
+     * data is cached per new gid; untouched glyphs are copied verbatim. */
+    hb_vector_t<hb_vector_t<char>> culled_vars;
+    hb_set_t culled_gids;
+    if (c->plan->has_avar2 && c->plan->avar2_reachable_ranges.get_population ())
+    {
+      hb_array_t<const F2DOT14> shared_tuples_array =
+	  (this+sharedTuples).as_array ((unsigned) sharedTupleCount * (unsigned) axisCount);
+      if (unlikely (!culled_vars.resize (num_glyphs))) return_trace (false);
+      /* The glyph data regions of a well-formed table are disjoint, so the
+       * retained glyphs' data add up to no more than the table.  Offsets are
+       * used as they are, though, and malformed ones can point every glyph
+       * at one region; charge each glyph's data to the table size so this
+       * pass, and the rewritten copies it keeps, cannot cost glyph count
+       * times table size. */
+      int64_t budget = c->source_blob->length;
+      auto cull_it = hb_iter (c->plan->new_to_old_gid_list);
+      if (cull_it->first == 0 && !(c->plan->flags & HB_SUBSET_FLAGS_NOTDEF_OUTLINE))
+	cull_it++;
+      for (auto &_ : cull_it)
+      {
+	hb_bytes_t var_data_bytes = get_glyph_var_data_bytes (c->source_blob, glyph_count, _.second);
+	if (var_data_bytes.length < GlyphVariationData::min_size) continue;
+	if (unlikely (!hb_budget_spend (budget, HB_BUDGET_1, var_data_bytes.length)))
+	{
+	  /* Fail the table rather than let the serializer retry it. */
+	  c->serializer->err (HB_SERIALIZE_ERROR_OTHER);
+	  return_trace (false);
+	}
+	bool changed = false;
+	if (unlikely (!var_data_bytes.as<GlyphVariationData> ()
+		      ->cull_tuple_variations (var_data_bytes, axisCount,
+					       shared_tuples_array,
+					       &c->plan->axes_old_index_tag_map,
+					       c->plan->avar2_reachable_ranges,
+					       culled_vars[_.first], &changed)))
+	  return_trace (false);
+	if (changed) culled_gids.add (_.first);
+      }
+      if (unlikely (culled_gids.in_error ())) return_trace (false);
+    }
 
     auto it = hb_iter (c->plan->new_to_old_gid_list);
     if (it->first == 0 && !(c->plan->flags & HB_SUBSET_FLAGS_NOTDEF_OUTLINE))
       it++;
-    unsigned int subset_data_size = 0;
+    unsigned subset_data_size = 0;
     unsigned padding_size = 0;
     for (auto &_ : it)
     {
       hb_codepoint_t old_gid = _.second;
-      unsigned glyph_data_size = get_glyph_var_data_bytes (c->source_blob, glyph_count, old_gid).length;
+      unsigned glyph_data_size = culled_gids.has (_.first)
+				 ? culled_vars[_.first].length
+				 : get_glyph_var_data_bytes (c->source_blob, glyph_count, old_gid).length;
       if (glyph_data_size % 2)
       {
         glyph_data_size++;
         padding_size++;
       }
 
-      subset_data_size += glyph_data_size;
+      if (unlikely (hb_unsigned_add_overflows (subset_data_size, glyph_data_size, &subset_data_size)))
+	return_trace (false);
     }
 
     /* According to the spec: If the short format (Offset16) is used for offsets,
@@ -471,12 +547,13 @@ struct gvar_GVAR
 #endif
     out->flags = long_offset ? 1 : 0;
 
-    HBUINT8 *subset_offsets = c->serializer->allocate_size<HBUINT8> ((long_offset ? 4 : 2) * (num_glyphs + 1), false);
+    unsigned subset_offsets_size = (long_offset ? 4 : 2) * (num_glyphs + 1);
+    HBUINT8 *subset_offsets = c->serializer->allocate_size<HBUINT8> (subset_offsets_size, false);
     if (!subset_offsets) return_trace (false);
 
     /* shared tuples */
     if (!sharedTupleCount || !sharedTuples)
-      out->sharedTuples = 0;
+      out->sharedTuples = (char *) subset_offsets + subset_offsets_size - (char *) out;
     else
     {
       unsigned int shared_tuple_size = F2DOT14::static_size * axisCount * sharedTupleCount;
@@ -523,9 +600,12 @@ struct gvar_GVAR
 	for (; last < gid; last++)
 	  ((HBUINT16 *) subset_offsets)[last] = glyph_offset / 2;
 
-      hb_bytes_t var_data_bytes = get_glyph_var_data_bytes (c->source_blob,
-							    glyph_count,
-							    old_gid);
+      hb_bytes_t var_data_bytes = culled_gids.has (gid)
+				  ? hb_bytes_t (culled_vars[gid].arrayZ,
+						culled_vars[gid].length)
+				  : get_glyph_var_data_bytes (c->source_blob,
+							      glyph_count,
+							      old_gid);
 
       hb_memcpy (subset_data, var_data_bytes.arrayZ, var_data_bytes.length);
       unsigned glyph_data_size = var_data_bytes.length;
@@ -566,7 +646,7 @@ struct gvar_GVAR
     unsigned end_offset = get_offset (glyph_count, glyph+1);
     if (unlikely (end_offset < start_offset)) return hb_bytes_t ();
     unsigned length = end_offset - start_offset;
-    hb_bytes_t var_data = blob->as_bytes ().sub_array (((unsigned) dataZ) + start_offset, length);
+    hb_bytes_t var_data = blob->as_bytes ().sub_array ((unsigned) dataZ).sub_array (start_offset, length);
     return likely (var_data.length >= GlyphVariationData::min_size) ? var_data : hb_bytes_t ();
   }
 
@@ -588,7 +668,8 @@ struct gvar_GVAR
 
     hb_scalar_cache_t *create_cache () const
     {
-      return hb_scalar_cache_t::create (table->sharedTupleCount);
+      return hb_scalar_cache_t::create (hb_min ((unsigned) table->sharedTupleCount,
+						+TupleVariationHeader::max_shared_tuple_count));
     }
 
     static void destroy_cache (hb_scalar_cache_t *cache)
@@ -600,7 +681,7 @@ struct gvar_GVAR
 
     accelerator_t (hb_face_t *face)
     {
-      table = hb_sanitize_context_t ().reference_table<gvar_GVAR> (face);
+      table = hb_sanitize_context_t ().reference_table<gvar_GVAR> (face, T::tableTag);
       /* If sanitize failed, set glyphCount to 0. */
       glyphCount = table->version.to_int () ? face->get_num_glyphs () : 0;
     }
@@ -717,9 +798,13 @@ struct gvar_GVAR
 				 const hb_array_t<contour_point_t> points,
 				 hb_glyf_scratch_t &scratch,
 				 hb_scalar_cache_t *gvar_cache = nullptr,
-				 bool phantom_only = false) const
+				 bool phantom_only = false,
+				 int64_t *budget = nullptr) const
     {
       if (unlikely (glyph >= glyphCount)) return true;
+      hb_scalar_cache_t *scalar_cache = gvar_cache ?
+					gvar_cache :
+					(hb_scalar_cache_t *) &Null(hb_scalar_cache_t);
 
       hb_bytes_t var_data_bytes = table->get_glyph_var_data_bytes (table.get_blob (), glyphCount, glyph);
       if (!var_data_bytes.as<GlyphVariationData> ()->has_data ()) return true;
@@ -728,9 +813,14 @@ struct gvar_GVAR
       shared_indices.clear ();
 
       typename GlyphVariationData::tuple_iterator_t iterator;
-      if (!GlyphVariationData::get_tuple_iterator (var_data_bytes, table->axisCount,
-						   var_data_bytes.arrayZ,
-						   shared_indices, &iterator))
+      bool has_tuples = GlyphVariationData::get_tuple_iterator (var_data_bytes, table->axisCount,
+							       var_data_bytes.arrayZ,
+							       shared_indices, &iterator);
+      /* The shared point numbers are decoded on every load. */
+      if (budget &&
+	  unlikely (!hb_budget_spend (*budget, HB_BUDGET_1, shared_indices.length)))
+	return false;
+      if (!has_tuples)
 	return true; /* so isn't applied at all */
 
       bool any_private_points = false;
@@ -758,10 +848,21 @@ struct gvar_GVAR
 
       do
       {
+	/* Evaluating a tuple's region walks the axes, whether or not the
+	 * tuple ends up applying. */
+	if (budget &&
+	    unlikely (!hb_budget_spend (*budget, HB_BUDGET_1, 1 + num_coords)))
+	  return false;
+
 	float scalar = iterator.current_tuple->calculate_scalar (coords, num_coords, shared_tuples,
-								 gvar_cache);
+								 scalar_cache);
 
 	if (scalar == 0.f) continue;
+
+	if (budget &&
+	    unlikely (!hb_budget_spend (*budget, HB_BUDGET_1,
+					 phantom_only && count >= 4 ? 4 : count)))
+	  return false;
 
 	if (!private_points_checked)
 	{
@@ -796,6 +897,11 @@ struct gvar_GVAR
 	    !GlyphVariationData::decompile_points (p, private_indices, end))
 	  return false;
 	const hb_array_t<unsigned int> &indices = has_private_points ? private_indices : shared_indices;
+
+	/* Point numbers can outnumber the points charged above. */
+	if (budget &&
+	    unlikely (!hb_budget_spend (*budget, HB_BUDGET_1, indices.length)))
+	  return false;
 
 	bool apply_to_all = (indices.length == 0);
 	unsigned num_deltas = apply_to_all ? points.length : indices.length;
@@ -992,7 +1098,8 @@ struct gvar_GVAR
   NNOffset32To<UnsizedArrayOf<F2DOT14>>
 		sharedTuples;	/* Offset from the start of this table to the shared tuple records.
 				 * Array of tuple records shared across all glyph variation data tables. */
-  GidOffsetType	glyphCountX;	/* The number of glyphs in this font. This must match the number of
+  GlyphCountType
+		glyphCountX;	/* The number of glyphs in this font. This must match the number of
 				 * glyphs stored elsewhere in the font. */
   HBUINT16	flags;		/* Bit-field that gives the format of the offset array that follows.
 				 * If bit 0 is clear, the offsets are uint16; if bit 0 is set, the
@@ -1004,17 +1111,54 @@ struct gvar_GVAR
 		offsetZ;	/* Offsets from the start of the GlyphVariationData array
 				 * to each GlyphVariationData table. */
   public:
-  DEFINE_SIZE_ARRAY (20, offsetZ);
+  DEFINE_SIZE_ARRAY (18 + GlyphCountType::static_size, offsetZ);
 };
 
-using gvar = gvar_GVAR<HBUINT16, HB_OT_TAG_gvar>;
-using GVAR = gvar_GVAR<HBUINT24, HB_OT_TAG_GVAR>;
-
-struct gvar_accelerator_t : gvar::accelerator_t {
-  gvar_accelerator_t (hb_face_t *face) : gvar::accelerator_t (face) {}
+struct gvar : gvar_GVAR<gvar, SmallTypes>
+{
+  static constexpr hb_tag_t tableTag = HB_OT_TAG_gvar;
 };
-struct GVAR_accelerator_t : GVAR::accelerator_t {
-  GVAR_accelerator_t (hb_face_t *face) : GVAR::accelerator_t (face) {}
+
+struct GVAR : gvar_GVAR<GVAR, MediumTypes>
+{
+  static constexpr hb_tag_t tableTag = HB_OT_TAG_GVAR;
+};
+
+struct gvar_accelerator_t : hb_dual_accelerator_t<gvar::accelerator_t,
+						  GVAR::accelerator_t>
+{
+  gvar_accelerator_t (hb_face_t *face) :
+    hb_dual_accelerator_t<gvar::accelerator_t, GVAR::accelerator_t> (face) {}
+
+  hb_scalar_cache_t *create_cache () const
+  {
+    if (has_data ()) return HB_DUAL_GET (*this, create_cache ());
+    return nullptr;
+  }
+
+  static void destroy_cache (hb_scalar_cache_t *cache)
+  {
+    hb_scalar_cache_t::destroy (cache);
+  }
+
+  bool apply_deltas_to_points (hb_codepoint_t glyph,
+			       hb_array_t<const int> coords,
+			       const hb_array_t<contour_point_t> points,
+			       hb_glyf_scratch_t &scratch,
+			       hb_scalar_cache_t *gvar_cache = nullptr,
+			       bool phantom_only = false,
+			       int64_t *budget = nullptr) const
+  {
+    return HB_DUAL_GET (*this, apply_deltas_to_points (glyph, coords, points,
+						       scratch, gvar_cache,
+						       phantom_only, budget));
+  }
+
+  unsigned int get_axis_count () const
+  {
+    if (has_data ()) return HB_DUAL_GET (*this, get_axis_count ());
+    return 0;
+  }
 };
 
 } /* namespace OT */
