@@ -1,7 +1,5 @@
-
-#line 1 "hb-number-parser.rl"
 /*
- * Copyright © 2019  Ebrahim Byagowi
+ * Copyright © 2019-2026  Ebrahim Byagowi
  *
  *  This is part of HarfBuzz, a text shaping library.
  *
@@ -30,208 +28,215 @@
 
 #include "hb.hh"
 
-
-#line 35 "hb-number-parser.hh"
-static const unsigned char _double_parser_trans_keys[] = {
-	0u, 0u, 43u, 57u, 46u, 57u, 48u, 57u, 43u, 57u, 48u, 57u, 48u, 101u, 48u, 57u, 
-	46u, 101u, 0
-};
-
-static const char _double_parser_key_spans[] = {
-	0, 15, 12, 10, 15, 10, 54, 10, 
-	56
-};
-
-static const unsigned char _double_parser_index_offsets[] = {
-	0, 0, 16, 29, 40, 56, 67, 122, 
-	133
-};
-
-static const char _double_parser_indicies[] = {
-	0, 1, 2, 3, 1, 4, 4, 
-	4, 4, 4, 4, 4, 4, 4, 4, 
-	1, 3, 1, 4, 4, 4, 4, 4, 
-	4, 4, 4, 4, 4, 1, 5, 5, 
-	5, 5, 5, 5, 5, 5, 5, 5, 
-	1, 6, 1, 7, 1, 1, 8, 8, 
-	8, 8, 8, 8, 8, 8, 8, 8, 
-	1, 8, 8, 8, 8, 8, 8, 8, 
-	8, 8, 8, 1, 5, 5, 5, 5, 
-	5, 5, 5, 5, 5, 5, 1, 1, 
-	1, 1, 1, 1, 1, 1, 1, 1, 
-	1, 9, 1, 1, 1, 1, 1, 1, 
-	1, 1, 1, 1, 1, 1, 1, 1, 
-	1, 1, 1, 1, 1, 1, 1, 1, 
-	1, 1, 1, 1, 1, 1, 1, 1, 
-	1, 9, 1, 8, 8, 8, 8, 8, 
-	8, 8, 8, 8, 8, 1, 3, 1, 
-	4, 4, 4, 4, 4, 4, 4, 4, 
-	4, 4, 1, 1, 1, 1, 1, 1, 
-	1, 1, 1, 1, 1, 9, 1, 1, 
-	1, 1, 1, 1, 1, 1, 1, 1, 
-	1, 1, 1, 1, 1, 1, 1, 1, 
-	1, 1, 1, 1, 1, 1, 1, 1, 
-	1, 1, 1, 1, 1, 9, 1, 0
-};
-
-static const char _double_parser_trans_targs[] = {
-	2, 0, 2, 3, 8, 6, 5, 5, 
-	7, 4
-};
-
-static const char _double_parser_trans_actions[] = {
-	0, 0, 1, 0, 2, 3, 0, 4, 
-	5, 0
-};
-
-static const int double_parser_start = 1;
-static const int double_parser_first_final = 6;
-static const int double_parser_error = 0;
-
-static const int double_parser_en_main = 1;
-
-
-#line 68 "hb-number-parser.rl"
-
-
-/* Works only for n < 512 */
-static inline double
-_pow10 (unsigned exponent)
+/* Grammar:
+ *   number  := sign? mantissa exponent?
+ *   sign    := '+' | '-'
+ *   mantissa:= digits ('.' digits?)?
+ *            | '.' digits
+ *   exponent:= ('e'|'E') sign? digits
+ */
+struct hb_number_parser_t
 {
-  static const double _powers_of_10[] =
+  /* Returns true if c was accepted; false ends the parse (c not consumed). */
+  bool consume (char c)
   {
-    1.0e+256,
-    1.0e+128,
-    1.0e+64,
-    1.0e+32,
-    1.0e+16,
-    1.0e+8,
-    10000.,
-    100.,
-    10.
-  };
-  unsigned mask = 1 << (ARRAY_LENGTH (_powers_of_10) - 1);
-  double result = 1;
-  for (const double *power = _powers_of_10; mask; ++power, mask >>= 1)
-    if (exponent & mask) result *= *power;
-  return result;
-}
+    switch (state)
+    {
+      case Start:
+	if (c == '+' || c == '-') { neg = (c == '-'); state = Sign; pos++; return true; }
+	if ('0' <= c && c <= '9') { add_int_digit (c - '0'); state = IntDigits; pos++; return true; }
+	if (c == '.') { state = AfterDotFromStart; pos++; return true; }
+	return false;
 
-/* a variant of strtod that also gets end of buffer in its second argument */
-static inline double
-strtod_rl (const char *p, const char **end_ptr /* IN/OUT */)
-{
+      case Sign:
+	if ('0' <= c && c <= '9') { add_int_digit (c - '0'); state = IntDigits; pos++; return true; }
+	if (c == '.') { state = AfterDotFromStart; pos++; return true; }
+	return false;
+
+      case IntDigits:
+	if ('0' <= c && c <= '9') { add_int_digit (c - '0'); pos++; return true; }
+	if (c == '.') { state = AfterDotFromInt; pos++; return true; }
+	if (c == 'e' || c == 'E') { enter_exponent (); return true; }
+	return false;
+
+      case AfterDotFromInt:
+	if ('0' <= c && c <= '9') { add_fraction_digit (c - '0'); state = FracDigits; pos++; return true; }
+	if (c == 'e' || c == 'E') { enter_exponent (); return true; }
+	return false;
+
+      case AfterDotFromStart:
+	if ('0' <= c && c <= '9') { add_fraction_digit (c - '0'); state = FracDigits; pos++; return true; }
+	return false;
+
+      case FracDigits:
+	if ('0' <= c && c <= '9') { add_fraction_digit (c - '0'); pos++; return true; }
+	if (c == 'e' || c == 'E') { enter_exponent (); return true; }
+	return false;
+
+      case ExpStart:
+	if (c == '+' || c == '-') { exp_neg = (c == '-'); state = ExpSign; pos++; return true; }
+	if ('0' <= c && c <= '9') { exp = c - '0'; state = ExpDigits; pos++; return true; }
+	rollback_exponent ();
+	return false;
+
+      case ExpSign:
+	if ('0' <= c && c <= '9') { exp = c - '0'; state = ExpDigits; pos++; return true; }
+	rollback_exponent ();
+	return false;
+
+      case ExpDigits:
+	if ('0' <= c && c <= '9')
+	{
+	  /* Saturate instead of overflowing; get_value() only needs to
+	   * know the exponent is far outside the double range, unless
+	   * exp_adjust (from a very long mantissa) cancels it. */
+	  if (likely (exp <= (INT64_MAX - 9) / 10)) exp = exp * 10 + (c - '0');
+	  pos++;
+	  return true;
+	}
+	return false;
+    }
+    return false;
+  }
+
+  /* Signal end of input.  Rolls back a dangling exponent.  Returns the
+   * accepted length, or 0 if no valid number was parsed. */
+  HB_NODISCARD size_t commit ()
+  {
+    if (state == ExpStart || state == ExpSign) rollback_exponent ();
+    return (state == Sign || state == AfterDotFromStart) ? 0 : pos;
+  }
+
+  /* Valid after `commit ()` returned nonzero. */
+  double get_value () const
+  {
+    double v = value;
+    if (!fraction.is_empty ()) v += fraction.get_value ();
+    if (neg) v *= -1.;
+
+    /* Zero mantissa: any exponent gives zero, and this avoids
+     * 0 * HUGE_VAL = nan for "0e441" where _pow10(441) is HUGE_VAL
+     * but exp_overflow didn't fire.  Preserves -0.0 for "-0e<...>". */
+    if (v == 0) return v;
+
+    /* Allow cancellation before bounding the net exponent. Three
+     * factors of 1e308 span the entire double range, including
+     * subnormals. Bound the work even when directed rounding keeps
+     * the result finite and nonzero. */
+    int64_t e = hb_saturate_add (exp_neg ? -exp : exp, exp_adjust);
+    e = hb_clamp (e, -3 * 308, 3 * 308);
+    while (e > 308)
+    {
+      v *= 1e308;
+      e -= 308;
+    }
+    while (e < -308)
+    {
+      v /= 1e308;
+      e += 308;
+    }
+    if (e > 0)
+      v *= hb_pow10 ((unsigned) e);
+    else if (e < 0)
+      v /= hb_pow10 ((unsigned) -e);
+    return v;
+  }
+
+private:
+  static constexpr uint64_t MAX_FRACT = 10000000000000000000ull; // 10^19
+  struct /* fraction */
+  {
+    void add (int digit)
+    {
+      if (likely (fraction <= MAX_FRACT / 10))
+      {
+	fraction = fraction * 10 + digit;
+	++count;
+      }
+      else if (drop < 0) drop = digit;
+      else if (digit != 0) sticky = true;
+    }
+
+    double get_value () const
+    {
+      /* (double) fraction rounds to nearest; division by an exact
+       * power of ten rounds once more.  Combined error < 1 ULP. */
+      double result = (double) fraction;
+      if (drop > 5 || (drop == 5 && (sticky || (fraction & 1))))
+	result += 1;
+      return result / hb_pow10 (count);
+    }
+
+    bool is_empty () const { return !count; }
+    bool is_zero () const { return !fraction; }
+    unsigned get_count () const { return count; }
+
+  private:
+    unsigned count = 0;
+    uint64_t fraction = 0;
+    int drop = -1; /* drop is the first digit we couldn't accumulate */
+    bool sticky = false; /* sticky is set when any later digit was nonzero. */
+  } fraction;
+
+  enum /* State */
+  {
+    Start, Sign, IntDigits,
+    AfterDotFromInt, AfterDotFromStart, FracDigits,
+    ExpStart, ExpSign, ExpDigits,
+  } state = Start, pre_exp_state = Start;
+
   double value = 0;
-  double frac = 0;
-  double frac_count = 0;
-  unsigned exp = 0;
-  bool neg = false, exp_neg = false, exp_overflow = false;
-  const unsigned long long MAX_FRACT = 0xFFFFFFFFFFFFFull; /* 2^52-1 */
-  const unsigned MAX_EXP = 0x7FFu; /* 2^11-1 */
+  int64_t exp = 0;
+  int64_t exp_adjust = 0;
+  bool neg = false, exp_neg = false, exp_speculation_active = false;
+  size_t pos = 0, pre_exp_pos = 0;
 
-  const char *pe = *end_ptr;
-  while (p < pe && ISSPACE (*p))
-    p++;
-
-  int cs;
-  
-#line 139 "hb-number-parser.hh"
-	{
-	cs = double_parser_start;
-	}
-
-#line 144 "hb-number-parser.hh"
-	{
-	int _slen;
-	int _trans;
-	const unsigned char *_keys;
-	const char *_inds;
-	if ( p == pe )
-		goto _test_eof;
-	if ( cs == 0 )
-		goto _out;
-_resume:
-	_keys = _double_parser_trans_keys + (cs<<1);
-	_inds = _double_parser_indicies + _double_parser_index_offsets[cs];
-
-	_slen = _double_parser_key_spans[cs];
-	_trans = _inds[ _slen > 0 && _keys[0] <=(*p) &&
-		(*p) <= _keys[1] ?
-		(*p) - _keys[0] : _slen ];
-
-	cs = _double_parser_trans_targs[_trans];
-
-	if ( _double_parser_trans_actions[_trans] == 0 )
-		goto _again;
-
-	switch ( _double_parser_trans_actions[_trans] ) {
-	case 1:
-#line 37 "hb-number-parser.rl"
-	{ neg = true; }
-	break;
-	case 4:
-#line 38 "hb-number-parser.rl"
-	{ exp_neg = true; }
-	break;
-	case 2:
-#line 40 "hb-number-parser.rl"
-	{
-	value = value * 10. + ((*p) - '0');
-}
-	break;
-	case 3:
-#line 43 "hb-number-parser.rl"
-	{
-	if (likely (frac <= MAX_FRACT / 10))
-	{
-	  frac = frac * 10. + ((*p) - '0');
-	  ++frac_count;
-	}
-}
-	break;
-	case 5:
-#line 50 "hb-number-parser.rl"
-	{
-	if (likely (exp * 10 + ((*p) - '0') <= MAX_EXP))
-	  exp = exp * 10 + ((*p) - '0');
-	else
-	  exp_overflow = true;
-}
-	break;
-#line 202 "hb-number-parser.hh"
-	}
-
-_again:
-	if ( cs == 0 )
-		goto _out;
-	if ( ++p != pe )
-		goto _resume;
-	_test_eof: {}
-	_out: {}
-	}
-
-#line 113 "hb-number-parser.rl"
-
-
-  *end_ptr = p;
-
-  if (frac_count) value += frac / _pow10 (frac_count);
-  if (neg) value *= -1.;
-
-  if (unlikely (exp_overflow))
+  void add_int_digit (int digit)
   {
-    if (value == 0) return value;
-    if (exp_neg)    return neg ? -DBL_MIN : DBL_MIN;
-    else            return neg ? -DBL_MAX : DBL_MAX;
+    /* Stop accumulating before the mantissa can overflow to
+     * infinity; each further integer digit is a factor of ten
+     * accounted for in exp_adjust instead. */
+    if (likely (value <= 1e307))
+      value = value * 10. + digit;
+    else
+      exp_adjust++;
   }
 
-  if (exp)
+  void add_fraction_digit (int digit)
   {
-    if (exp_neg) value /= _pow10 (exp);
-    else         value *= _pow10 (exp);
+    /* The fraction accumulator can retain up to 20 significant digits.
+     * Leave room for them in hb_pow10 (count), which stops at 308.
+     * With a zero integer part, shift extra leading zeros into the
+     * exponent. Otherwise the remaining fraction is negligible. */
+    if (unlikely (fraction.get_count () >= 308 - 20 && fraction.is_zero ()))
+    {
+      if (value == 0 && digit == 0)
+	exp_adjust--;
+      else if (value == 0)
+	fraction.add (digit);
+      return;
+    }
+    fraction.add (digit);
   }
 
-  return value;
-}
+  void enter_exponent ()
+  {
+    pre_exp_state = state;
+    pre_exp_pos = pos;
+    exp_speculation_active = true;
+    state = ExpStart;
+    pos++;
+  }
+
+  void rollback_exponent ()
+  {
+    if (unlikely (!exp_speculation_active)) return;
+    state = pre_exp_state;
+    pos = pre_exp_pos;
+    exp = 0;
+    exp_neg = false;
+    exp_speculation_active = false;
+  }
+};
 
 #endif /* HB_NUMBER_PARSER_HH */

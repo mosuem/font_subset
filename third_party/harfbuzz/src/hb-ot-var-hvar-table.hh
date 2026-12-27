@@ -49,6 +49,12 @@ struct index_map_subset_plan_t
 	     bool bypass_empty = true)
   {
     map_count = 0;
+    full_map_count = plan->new_to_old_gid_list.length ?
+		     plan->new_to_old_gid_list.tail ().first + 1 : 0;
+    /* Only the advance mapping may be dropped in favor of implicit
+     * glyph-id indexing (for the others a null offset means no deltas),
+     * and only when the source was map-less too, preserving its form. */
+    can_drop_to_implicit = !bypass_empty && !index_map;
     max_inners.init ();
     output_map.init ();
 
@@ -98,6 +104,8 @@ struct index_map_subset_plan_t
 
       hb_codepoint_t old_gid = _.second;
       unsigned int v = index_map ? index_map->map (old_gid): old_gid;
+      /* NO_VARIATIONS_INDEX references no row. Keep collecting later glyphs. */
+      if (v == HB_OT_LAYOUT_NO_VARIATIONS_INDEX) continue;
       unsigned int outer = v >> 16;
       unsigned int inner = v & 0xFFFF;
       outer_map.add (outer);
@@ -113,7 +121,7 @@ struct index_map_subset_plan_t
     output_map.fini ();
   }
 
-  void remap (const DeltaSetIndexMap *input_map,
+  bool remap (const DeltaSetIndexMap *input_map,
 	      const hb_inc_bimap_t &outer_map,
 	      const hb_vector_t<hb_inc_bimap_t> &inner_maps,
 	      const hb_subset_plan_t *plan)
@@ -128,7 +136,7 @@ struct index_map_subset_plan_t
       if (bit_count > inner_bit_count) inner_bit_count = bit_count;
     }
 
-    if (unlikely (!output_map.resize (map_count))) return;
+    if (unlikely (max_inners.in_error () || !output_map.resize (map_count))) return false;
     for (const auto &_ : plan->new_to_old_gid_list)
     {
       hb_codepoint_t new_gid = _.first;
@@ -137,6 +145,13 @@ struct index_map_subset_plan_t
       if (unlikely (new_gid >= map_count)) break;
 
       uint32_t v = input_map? input_map->map (old_gid) : old_gid;
+      if (v == HB_OT_LAYOUT_NO_VARIATIONS_INDEX)
+      {
+        /* Preserve both halves of the 0xFFFFFFFF sentinel verbatim. */
+        outer_bit_count = inner_bit_count = 16;
+        output_map.arrayZ[new_gid] = v;
+        continue;
+      }
       unsigned outer = v >> 16;
       unsigned new_outer = outer_map[outer];
       unsigned bit_count = (new_outer == 0) ? 1 : hb_bit_storage (new_outer);
@@ -144,6 +159,7 @@ struct index_map_subset_plan_t
 
       output_map.arrayZ[new_gid] = (new_outer << 16) | (inner_maps[outer][v & 0xFFFF]);
     }
+    return true;
   }
 
   bool remap_after_instantiation (const hb_subset_plan_t *plan,
@@ -159,8 +175,8 @@ struct index_map_subset_plan_t
       if (unlikely (new_gid >= map_count)) break;
 
       uint32_t v = output_map.arrayZ[new_gid];
-      uint32_t *new_varidx;
-      if (!varidx_map.has (v, &new_varidx))
+      uint32_t *new_varidx = &v;
+      if (v != HB_OT_LAYOUT_NO_VARIATIONS_INDEX && !varidx_map.has (v, &new_varidx))
         return false;
 
       output_map.arrayZ[new_gid] = *new_varidx;
@@ -180,14 +196,31 @@ struct index_map_subset_plan_t
   unsigned int get_width ()           const { return ((outer_bit_count + inner_bit_count + 7) / 8); }
   unsigned int get_map_count ()       const { return map_count; }
 
-  unsigned int get_size () const
-  { return (map_count? (DeltaSetIndexMap::min_size + get_width () * map_count): 0); }
+  size_t get_size () const
+  {
+    if (!map_count) return 0;
+    return hb_unsigned_mul_add_saturate (get_width (), map_count,
+					 DeltaSetIndexMap::min_size);
+  }
 
-  bool is_identity () const { return get_output_map ().length == 0; }
+  bool is_identity () const
+  {
+    if (!output_map) return true;
+    /* An advance map whose entries are the identity over every output
+     * glyph is equivalent to implicit glyph-id indexing; drop it.  A
+     * truncated map doesn't qualify: glyphs past its end share its last
+     * value, not their own ids. */
+    if (!can_drop_to_implicit || map_count != full_map_count) return false;
+    for (unsigned i = 0; i < map_count; i++)
+      if (output_map.arrayZ[i] != i) return false;
+    return true;
+  }
   hb_array_t<const uint32_t> get_output_map () const { return output_map.as_array (); }
 
   protected:
   unsigned int map_count;
+  unsigned int full_map_count;
+  bool can_drop_to_implicit;
   hb_vector_t<unsigned int> max_inners;
   unsigned int outer_bit_count;
   unsigned int inner_bit_count;
@@ -199,7 +232,7 @@ struct hvarvvar_subset_plan_t
   hvarvvar_subset_plan_t() : inner_maps (), index_map_plans () {}
   ~hvarvvar_subset_plan_t() { fini (); }
 
-  void init (const hb_array_t<const DeltaSetIndexMap *> &index_maps,
+  bool init (const hb_array_t<const DeltaSetIndexMap *> &index_maps,
 	     const ItemVariationStore &_var_store,
 	     const hb_subset_plan_t *plan)
   {
@@ -213,7 +246,9 @@ struct hvarvvar_subset_plan_t
 
     inner_maps.resize (var_store->get_sub_table_count ());
 
-    if (unlikely (!index_map_plans.length || !inner_sets.length || !inner_maps.length)) return;
+    if (unlikely (index_map_plans.in_error () || inner_sets.in_error () || inner_maps.in_error ()))
+      return false;
+    if (unlikely (!index_map_plans.length || !inner_sets.length || !inner_maps.length)) return true;
 
     bool retain_adv_map = false;
     index_map_plans[0].init (index_maps[0], outer_map, inner_sets, plan, false);
@@ -250,7 +285,10 @@ struct hvarvvar_subset_plan_t
       inner_maps[i].add_set (inner_sets[i]);
 
     for (unsigned int i = 0; i < index_maps.length; i++)
-      index_map_plans[i].remap (index_maps[i], outer_map, inner_maps, plan);
+      if (unlikely (!index_map_plans[i].remap (index_maps[i], outer_map, inner_maps, plan)))
+	return false;
+
+    return true;
   }
 
   /* remap */
@@ -357,7 +395,9 @@ struct HVARVVAR
 				index_maps;
 
     ((T*)this)->listup_index_maps (index_maps);
-    hvar_plan.init (index_maps.as_array (), this+varStore, c->plan);
+    /* A plain false would only drop the table; fail the subset instead. */
+    if (unlikely (!hvar_plan.init (index_maps.as_array (), this+varStore, c->plan)))
+      return_trace (c->serializer->check_success (false));
 
     T *out = c->serializer->allocate_min<T> ();
     if (unlikely (!out)) return_trace (false);
@@ -390,10 +430,18 @@ struct HVARVVAR
     }
     else
     {
+      /* avar2 partial instancing: cull unreachable regions. */
+      hb_set_t dead_regions;
+      if (c->plan->has_avar2)
+	hvar_plan.var_store->collect_dead_regions (c->plan->axes_old_index_tag_map,
+						   c->plan->avar2_reachable_ranges,
+						   dead_regions);
+
       if (unlikely (!out->varStore
 		    .serialize_serialize (c->serializer,
 					  hvar_plan.var_store,
-					  hvar_plan.inner_maps.as_array ())))
+					  hvar_plan.inner_maps.as_array (),
+					  dead_regions.get_population () ? &dead_regions : nullptr)))
       return_trace (false);
     }
 
@@ -406,6 +454,9 @@ struct HVARVVAR
 				    const int *coords, unsigned int coord_count,
 				    hb_scalar_cache_t *store_cache = nullptr) const
   {
+    /* Implicit mapping uses outer index zero and the glyph id as the
+     * inner index. An oversized glyph id must not select another table. */
+    if (!advMap && glyph > 0xFFFFu) return 0.f;
     uint32_t varidx = (this+advMap).map (glyph);
     return (this+varStore).get_delta (varidx,
 				      coords, coord_count,

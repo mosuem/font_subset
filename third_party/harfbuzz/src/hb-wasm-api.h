@@ -189,12 +189,18 @@ HB_WASM_API (bool_t, face_copy_table) (HB_WASM_EXEC_ENV
 HB_WASM_API (unsigned, face_get_upem) (HB_WASM_EXEC_ENV
 				       ptr_d(face_t, face));
 
+HB_WASM_API (void, face_destroy) (HB_WASM_EXEC_ENV
+				  ptr_d(face_t, face));
+
 /* font */
 
 typedef struct font_t font_t;
 
 HB_WASM_API (ptr_t(font_t), font_create) (HB_WASM_EXEC_ENV
 					  ptr_d(face_t, face));
+
+HB_WASM_API (void, font_destroy) (HB_WASM_EXEC_ENV
+				  ptr_d(font_t, font));
 
 HB_WASM_API (ptr_t(face_t), font_get_face) (HB_WASM_EXEC_ENV
 					    ptr_d(font_t, font));
@@ -233,7 +239,7 @@ HB_WASM_API (bool_t, font_get_glyph_extents) (HB_WASM_EXEC_ENV
 HB_WASM_API (void, font_glyph_to_string) (HB_WASM_EXEC_ENV
 					  ptr_d(font_t, font),
 					  codepoint_t glyph,
-					  char *s, uint32_t size);
+					  ptr_d(char, s), uint32_t size);
 
 
 typedef struct
@@ -241,6 +247,10 @@ typedef struct
   unsigned int length;
   ptr_t(int) coords;
 } coords_t;
+#define COORDS_INIT {0, 0}
+
+HB_WASM_API (void, coords_free) (HB_WASM_EXEC_ENV
+				 ptr_d(coords_t, coords));
 
 HB_WASM_API (bool_t, font_copy_coords) (HB_WASM_EXEC_ENV
 					  ptr_d(font_t, font),
@@ -297,12 +307,27 @@ typedef struct
 #define FEATURE_GLOBAL_START	0
 #define FEATURE_GLOBAL_END	((uint32_t) -1)
 
+typedef struct
+{
+  uint32_t length;
+  ptr_t(feature_t) features;
+} features_t;
+#define FEATURES_INIT {0, 0}
+
+HB_WASM_API (bool_t, feature_copy_contents) (HB_WASM_EXEC_ENV
+					       ptr_d(const feature_t, features),
+					       uint32_t num_features,
+					       ptr_d(features_t, output));
+
+HB_WASM_API (void, features_free) (HB_WASM_EXEC_ENV
+				     ptr_d(features_t, features));
+
 HB_WASM_API (bool_t, shape_with) (HB_WASM_EXEC_ENV
 				  ptr_d(font_t, font),
 				  ptr_d(buffer_t, buffer),
 				  ptr_d(const feature_t, features),
 				  uint32_t num_features,
-				  const char *shaper);
+				  ptr_d(const char, shaper));
 
 /* Implement these in your shaper. */
 
